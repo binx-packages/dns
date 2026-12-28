@@ -4,3 +4,4 @@ bench/data/
 bench/rust/target/
 tools/rust/target/
 .DS_Store
+examples/signed.zone

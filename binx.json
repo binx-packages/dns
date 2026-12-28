@@ -2,7 +2,7 @@
   "name": "dns",
   "license": "Apache-2.0",
   "dependencies": {
-    "ip": "../ip"
+    "ip": "github.com/binx-packages/ip@0.1.0"
   },
   "c": {
     "parallel": true
