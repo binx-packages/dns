@@ -38,6 +38,14 @@ enum Line {
     }
   }
 
+  // The address of the other side, "" once it's gone.
+  fn address(self) -> String {
+    match self {
+      Plain(c) -> c.address()
+      Secure(c) -> c.address()
+    }
+  }
+
   fn close(self) {
     match self {
       Plain(c) -> c.close()

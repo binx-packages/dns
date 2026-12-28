@@ -6,7 +6,6 @@
   messages, slow clients, and too many at once.
 */
 
-import asking.udp
 import asking.client.{Protocol}
 import asking.stream.{Incoming, Line}
 import messages.data.{Tsig}
@@ -23,8 +22,7 @@ import wire.{reading, writing}
 
 type Request {
   message: Message
-  // The client's address over UDP and HTTPS. "" over TCP and TLS: BinX's `net` doesn't
-  // tell it.
+  // The client's address. Over UDP anybody can write another's on a question.
   client: String
   protocol: Protocol
   // The name of the key that signed it, or "".
@@ -43,8 +41,10 @@ type Server {
   keys: List[Key] = []
   // The largest answer over UDP, in bytes. Longer ones are asked again over TCP.
   size: Int = 1232
-  // How many processes read datagrams. 0: one for each two cores.
-  workers: Int = 0
+  // The handler answers from memory, without waiting for anything, as an `authority` does.
+  // Then it runs in the process that reads the questions over UDP: more answers a second,
+  // but one that waits makes everybody wait.
+  direct: Bool = false
   // How many questions are being answered at once. What comes above it is dropped.
   max_questions: Int = 10_000
   // How many connections may be open.
@@ -56,30 +56,39 @@ type Server {
 // A server that answers.
 type Running {
   port: Int
-  private processes: List[Process]
+  private accepting: Process
   private listener: net.Listener
-  private sockets: List[udp.Socket]
+  // Not over TLS.
+  private messages: Messages?
 
   // Stops it, and gives its port back. Questions that are being answered may stay
   // without an answer.
   fn stop(self) {
-    for p in self.processes {
-      p.stop_with("the DNS server stops")
+    self.accepting.stop_with("the DNS server stops")
+    match self.messages {
+      some(m) -> m.socket.close()
+      none -> {}
     }
-    // Nobody may still read from a socket when it closes.
     self.wait()
     self.listener.close_listener()
-    for s in self.sockets {
-      s.close()
-    }
   }
 
   // Waits until it stops: for the end of `main`.
   fn wait(self) {
-    for p in self.processes {
-      let _ = p.wait()
+    let _ = self.accepting.wait()
+    match self.messages {
+      some(m) -> {
+        let _ = m.reading.wait()
+      }
+      none -> {}
     }
   }
+}
+
+// The questions over UDP, and who reads them: until the socket closes.
+type Messages {
+  socket: net.Udp
+  reading: Process
 }
 
 /*
@@ -97,19 +106,13 @@ fn serve(server: Server, handler: fn(Request) -> Message!) -> Running! {
   if encrypted {
     let listener = secure_listener(server, wanted)
     let p = spawn accept(fn() => listener.accept(), fn(c) => stream.Secure(c), client.Tls, job)
-    return Running(listener.tcp.port, [p], listener.tcp, [])
+    return Running(listener.tcp.port, p, listener.tcp, none)
   }
 
   let both = sockets(server.address, server.port < 0 ? List.filled(20, 0) : [wanted])
-  var processes = [spawn accept(fn() => both.listener.accept(), fn(c) => stream.Plain(c), client.Tcp, job)]
-  let cores = (process.stats().workers + 1) / 2
-  var all = [both.socket]
-  for _ in 0..server.workers < 1 ? cores : server.workers {
-    let socket = both.socket.share()
-    all.push(socket)
-    processes.push(spawn read_datagrams(socket, job))
-  }
-  Running(both.listener.port, processes, both.listener, all)
+  let accepting = spawn accept(fn() => both.listener.accept(), fn(c) => stream.Plain(c), client.Tcp, job)
+  let reading = spawn keep_reading(both.socket, job)
+  Running(both.listener.port, accepting, both.listener, Messages(both.socket, reading))
 }
 
 private fn secure_listener(server: Server, port: Int) -> tls.Listener! {
@@ -121,7 +124,7 @@ private fn secure_listener(server: Server, port: Int) -> tls.Listener! {
 }
 
 type Sockets {
-  socket: udp.Socket
+  socket: net.Udp
   listener: net.Listener
 }
 
@@ -130,8 +133,10 @@ type Sockets {
 fn sockets(address: String, ports: List[Int]) -> Sockets! {
   var last: Error? = none
   for wanted in ports {
-    let socket = udp.listen(address, wanted)
-    let listener = net.listen_on(address, socket.port()) catch e {
+    let socket = net.udp_on(address, wanted)
+    // Questions that come at the same moment wait here; what doesn't fit is lost.
+    socket.room(4_000_000)
+    let listener = net.listen_on(address, socket.port) catch e {
       socket.close()
       last = e
       continue
@@ -153,32 +158,41 @@ type Job {
   connections: shared.Number
 }
 
-// ================================================================ datagrams
+// ================================================================ UDP
 
-private fn read_datagrams(socket: udp.Socket, job: Job) {
-  var quiet = 0
+// Reads until the socket closes. With `direct`, a handler that crashes takes the reader
+// with it: then another one goes on.
+private fn keep_reading(socket: net.Udp, job: Job) {
   while true {
-    match socket.next(quiet == 0 ? udp.LOOK : 0) {
-      some(d) -> {
-        quiet = 0
-        if job.questions.get() < job.server.max_questions {
-          job.questions.add(1)
-          let p = spawn answer_datagram(socket, d, job)
-          spawn count_out(p, job.questions)
-        }
-      }
-      none -> {
-        quiet += 1
-        // After two seconds without a question the first one may wait a little more.
-        time.sleep(quiet < 2000 ? 1 : 4)
-      }
+    let reading = spawn read_messages(socket, job)
+    match reading.wait() {
+      Finished -> return
+      _ -> continue
     }
   }
 }
 
-private fn answer_datagram(socket: udp.Socket, d: udp.Datagram, job: Job) {
-  for bytes in answers(d.data, d.address() catch "", client.Udp, job.server, job.handler) {
-    socket.answer(d, bytes)
+private fn read_messages(socket: net.Udp, job: Job) {
+  while true {
+    match socket.receive() {
+      some(p) -> {
+        if job.server.direct {
+          answer_message(socket, p, job)
+        } else if job.questions.get() < job.server.max_questions {
+          job.questions.add(1)
+          let answering = spawn answer_message(socket, p, job)
+          spawn count_out(answering, job.questions)
+        }
+      }
+      none -> return
+    }
+  }
+}
+
+private fn answer_message(socket: net.Udp, p: net.Packet, job: Job) {
+  for bytes in answers(p.data, p.from.address(), client.Udp, job.server, job.handler) {
+    // A client that can't be reached asks again, or not.
+    socket.send(p.from, bytes) catch _ {}
   }
 }
 
@@ -212,6 +226,7 @@ private fn count_out(p: Process, number: shared.Number) {
 }
 
 private fn answer_connection(line: Line, protocol: Protocol, job: Job) {
+  let address = line.address()
   var come = Incoming(line)
   while true {
     let next = come.next(time.now_ms() + job.server.idle) catch _ {
@@ -223,7 +238,7 @@ private fn answer_connection(line: Line, protocol: Protocol, job: Job) {
       break
     }
     var open = true
-    for out in answers(bytes, "", protocol, job.server, job.handler) {
+    for out in answers(bytes, address, protocol, job.server, job.handler) {
       open = open and sent(line, out, job.server.idle)
     }
     if not open {

@@ -4,6 +4,6 @@
     "dns": ".."
   },
   "permissions": {
-    "dns": ["network", "files", "c"]
+    "dns": ["network", "files"]
   }
 }

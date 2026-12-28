@@ -3,7 +3,7 @@
   own question.
 */
 
-import asking.{transfers, udp}
+import asking.transfers
 import asking.stream.{Incoming, Line}
 import base64
 import crypto
@@ -143,7 +143,7 @@ type Client {
       return Invalid("over UDP the server is an IP address, not \"{self.server}\"")
     }
     let signed = self.outgoing(question)
-    let socket = udp.connect(self.server, self.at_port(), self.timeout)
+    let socket = net.udp_connect(self.server, self.at_port())
     let answer = self.exchange(socket, question, signed, ends) catch e {
       socket.close()
       return e
@@ -155,10 +155,11 @@ type Client {
     answer
   }
 
-  private fn exchange(self, socket: udp.Socket, question: Message, signed: Outgoing, ends: Int) -> Message! {
+  private fn exchange(self, socket: net.UdpConn, question: Message, signed: Outgoing, ends: Int) -> Message! {
     socket.send(signed.bytes)
     for _ in 0..MAX_STRAYS {
-      let data = socket.receive(ends)
+      let left = ends - time.now_ms()
+      let data = socket.receive_within(left < 1 ? 1 : left)
       // What isn't an answer to this question is somebody else's, or a forgery.
       let answer = incoming(data, question, signed) catch Invalid {
         continue

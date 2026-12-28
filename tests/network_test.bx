@@ -3,7 +3,7 @@
   UDP, TCP, TLS and HTTPS.
 */
 
-import asking.{stream, udp}
+import asking.stream
 import dns
 import http
 import net
@@ -43,7 +43,7 @@ fn start(server: dns.Server) -> dns.Running! {
 }
 
 fn local() -> dns.Server {
-  dns.Server(address: "127.0.0.1", port: -1, workers: 1)
+  dns.Server(address: "127.0.0.1", port: -1)
 }
 
 fn secure() -> dns.Server {
@@ -146,16 +146,16 @@ fn failure[T](answer: T!) -> String {
 fn test_servers_that_do_not_answer() -> ! {
   // Nobody listens.
   let closed = dns.Client("127.0.0.1", 1, timeout: 200)
-  assert(failure(closed.ask("a.test", dns.TypeA)).contains("nobody listens"))
+  assert(failure(closed.ask("a.test", dns.TypeA)).contains("Connection refused"))
   var tcp = closed
   tcp.protocol = dns.Tcp
   assert(failure(tcp.ask("a.test", dns.TypeA)) != "")
 
   // Somebody listens and says nothing.
-  let deaf = udp.listen("127.0.0.1", 0)
-  let c = dns.Client("127.0.0.1", deaf.port(), timeout: 60, tries: 2)
+  let deaf = net.udp_on("127.0.0.1", 0)
+  let c = dns.Client("127.0.0.1", deaf.port, timeout: 60, tries: 2)
   let before = time.now_ms()
-  assert_eq(failure(c.ask("a.test", dns.TypeA)), "no answer came in time")
+  assert(failure(c.ask("a.test", dns.TypeA)).starts_with("no answer came in "))
   assert(time.now_ms() - before >= 120)
   deaf.close()
 
@@ -165,18 +165,20 @@ fn test_servers_that_do_not_answer() -> ! {
 }
 
 // Answers each datagram with what `make` gives for the question, one after the other.
-fn pretend(socket: udp.Socket, make: fn(dns.Message) -> List[Bytes]) {
+fn pretend(socket: net.Udp, make: fn(dns.Message) -> List[Bytes]) {
   while true {
-    match socket.next(200) {
+    match socket.receive() {
       some(d) -> {
         let m = dns.read(d.data) catch _ {
           continue
         }
         for b in make(m) {
-          socket.answer(d, b)
+          socket.send(d.from, b) catch e {
+            panic(e.message)
+          }
         }
       }
-      none -> time.sleep(1)
+      none -> return
     }
   }
 }
@@ -194,7 +196,7 @@ fn right(q: dns.Message, address: String) -> dns.Message {
 }
 
 fn test_forged_answers_are_passed_over() -> ! {
-  let socket = udp.listen("127.0.0.1", 0)
+  let socket = net.udp_on("127.0.0.1", 0)
   let p = spawn pretend(
     socket,
     fn(q: dns.Message) -> List[Bytes] {
@@ -219,13 +221,13 @@ fn test_forged_answers_are_passed_over() -> ! {
       ]
     },
   )
-  let c = dns.Client("127.0.0.1", socket.port())
+  let c = dns.Client("127.0.0.1", socket.port)
   assert_eq(c.ask("a.test", dns.TypeA)?.answers[0].data, dns.A("192.0.2.1"))
   p.stop()
   socket.close()
 
   // The capitals have to come back, when they were asked for.
-  let other = udp.listen("127.0.0.1", 0)
+  let other = net.udp_on("127.0.0.1", 0)
   let lazy = spawn pretend(
     other,
     fn(q: dns.Message) -> List[Bytes] {
@@ -234,7 +236,7 @@ fn test_forged_answers_are_passed_over() -> ! {
       [bytes(m), bytes(right(q, "192.0.2.2"))]
     },
   )
-  let mixing = dns.Client("127.0.0.1", other.port(), mix_capitals: true)
+  let mixing = dns.Client("127.0.0.1", other.port, mix_capitals: true)
   let name = "a-long-name-with-many-letters.example.test"
   assert_eq(mixing.ask(name, dns.TypeA)?.answers[0].data, dns.A("192.0.2.2"))
   lazy.stop()
@@ -242,7 +244,7 @@ fn test_forged_answers_are_passed_over() -> ! {
 }
 
 fn test_too_many_forgeries() -> ! {
-  let socket = udp.listen("127.0.0.1", 0)
+  let socket = net.udp_on("127.0.0.1", 0)
   let p = spawn pretend(
     socket,
     fn(q: dns.Message) -> List[Bytes] {
@@ -257,9 +259,9 @@ fn test_too_many_forgeries() -> ! {
     },
   )
   // The client goes to TCP, where the real server is.
-  let listener = net.listen_on("127.0.0.1", socket.port())
+  let listener = net.listen_on("127.0.0.1", socket.port)
   let real = spawn one_connection(listener)
-  let c = dns.Client("127.0.0.1", socket.port(), tries: 1)
+  let c = dns.Client("127.0.0.1", socket.port, tries: 1)
   assert_eq(c.ask("a.test", dns.TypeA)?.answers[0].data, dns.A("192.0.2.9"))
   let _ = real.wait()
 
@@ -291,7 +293,7 @@ fn one_connection(listener: net.Listener) {
 }
 
 fn test_a_server_from_before_edns() -> ! {
-  let socket = udp.listen("127.0.0.1", 0)
+  let socket = net.udp_on("127.0.0.1", 0)
   let p = spawn pretend(
     socket,
     fn(q: dns.Message) -> List[Bytes] {
@@ -301,7 +303,7 @@ fn test_a_server_from_before_edns() -> ! {
       }
     },
   )
-  let m = dns.Client("127.0.0.1", socket.port()).ask("a.test", dns.TypeA)
+  let m = dns.Client("127.0.0.1", socket.port).ask("a.test", dns.TypeA)
   assert_eq(m.code, dns.NoError)
   assert_eq(m.answers.len(), 1)
   p.stop()
@@ -362,7 +364,7 @@ fn test_pages_of_dns_over_https() -> ! {
 fn test_what_a_server_does_with_the_odd() -> ! {
   let s = start(local())
   let q = dns.query("web.example.test", dns.TypeA)
-  let socket = udp.connect("127.0.0.1", s.port, 1000)
+  let socket = net.udp_connect("127.0.0.1", s.port)
 
   // An answer, and something too short, get nothing; the question after them does.
   var answer = q
@@ -370,12 +372,12 @@ fn test_what_a_server_does_with_the_odd() -> ! {
   socket.send(answer.write()?)
   socket.send("short".to_bytes())
   socket.send(q.write()?)
-  assert_eq(dns.read(socket.receive(time.now_ms() + 1000)?)?.id, q.id)
+  assert_eq(dns.read(socket.receive_within(1000)?)?.id, q.id)
 
   // What can't be read gets FormErr, with its id.
   let bad = "0102000000ff0000000000".to_bytes()
   socket.send(bad)
-  let m = dns.read(socket.receive(time.now_ms() + 1000)?)
+  let m = dns.read(socket.receive_within(1000)?)
   assert_eq(m.code, dns.FormErr)
   assert_eq(m.id, bad.uint16_be(0))
   socket.close()
@@ -407,8 +409,16 @@ fn test_what_a_server_does_with_the_odd() -> ! {
 }
 
 fn test_a_handler_that_fails() -> ! {
+  for direct in [false, true] {
+    var settings = local()
+    settings.direct = direct
+    handler_that_fails(settings)
+  }
+}
+
+fn handler_that_fails(settings: dns.Server) -> ! {
   let s = dns.serve(
-    local(),
+    settings,
     fn(r: dns.Request) -> dns.Message! {
       match r.message.questions[0].name {
         "fails.test." -> Unavailable("the database is away")
@@ -422,6 +432,7 @@ fn test_a_handler_that_fails() -> ! {
           m.questions[0].name = "not..a.name"
           m
         }
+        "stops.test." -> panic("a handler with a mistake")
         _ -> {
           var m = r.message.reply(dns.NoError)
           m.answers = [dns.Record(r.message.questions[0].name, dns.txt("{r.client} {r.protocol} {r.key}"))]
@@ -435,6 +446,12 @@ fn test_a_handler_that_fails() -> ! {
   assert_eq(c.ask("odd.test", dns.TypeA)?.code, dns.ServFail)
   assert_eq(c.ask("worse.test", dns.TypeA)?.code, dns.ServFail)
   assert_eq(c.ask("a.test", dns.TypeTXT)?.answers[0].data.text(), "\"127.0.0.1 udp \"")
+  let tcp = dns.Client("127.0.0.1", s.port, protocol: dns.Tcp)
+  assert_eq(tcp.ask("a.test", dns.TypeTXT)?.answers[0].data.text(), "\"127.0.0.1 tcp \"")
+
+  // One that crashes gives no answer, and the next question gets its own.
+  assert(failure(c.ask("stops.test", dns.TypeA)) != "")
+  assert_eq(c.ask("a.test", dns.TypeTXT)?.answers.len(), 1)
   s.stop()
   let ended = s
   ended.wait()
@@ -460,18 +477,18 @@ fn test_limits_of_a_server() -> ! {
   settings.max_questions = 0
   let busy = start(settings)
   let u = dns.Client("127.0.0.1", busy.port, timeout: 50, tries: 1)
-  assert_eq(failure(u.ask("web.example.test", dns.TypeA)), "no answer came in time")
+  assert(failure(u.ask("web.example.test", dns.TypeA)).starts_with("no answer came in "))
   busy.stop()
 
   // Settings that can't be.
   assert(failure(start(dns.Server(cert: "a.pem"))).contains("only one of them"))
   assert(failure(start(dns.Server(cert: "a.pem", cert_key: "b.pem"))) != "")
-  assert(failure(start(dns.Server(address: "192.0.2.1", port: 15399))).contains("can't be used for UDP"))
-  assert(failure(start(dns.Server(address: "nowhere", port: 15399))).contains("isn't an IP address"))
+  assert(failure(start(dns.Server(address: "192.0.2.1", port: 15399))).contains("192.0.2.1"))
+  assert(failure(start(dns.Server(address: "nowhere", port: 15399))).contains("isn't an address to listen on"))
 }
 
 fn test_all_addresses_of_the_computer() -> ! {
-  let s = start(dns.Server(port: -1, workers: 2))
+  let s = start(dns.Server(port: -1))
   for address in ["127.0.0.1", "::1"] {
     for p in [dns.Udp, dns.Tcp] {
       let c = dns.Client(address, s.port, protocol: p)
@@ -479,4 +496,20 @@ fn test_all_addresses_of_the_computer() -> ! {
     }
   }
   s.stop()
+}
+
+// A server of the own network, whose address says the network card.
+fn test_an_address_with_a_network_card() -> ! {
+  let s = start(dns.Server(port: -1))
+  for card in ["lo", "lo0"] {
+    let c = dns.Client("::1%{card}", s.port, tries: 1)
+    match c.ask("web.example.test", dns.TypeA) {
+      ok(m) -> {
+        assert_eq(m.code, dns.NoError)
+        return
+      }
+      err(_) -> {}
+    }
+  }
+  assert(false, "no loopback")
 }

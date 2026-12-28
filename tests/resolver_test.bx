@@ -55,7 +55,7 @@ fn failure[T](answer: T!) -> String {
 }
 
 fn local() -> dns.Server {
-  dns.Server(address: "127.0.0.1", port: -1, workers: 1)
+  dns.Server(address: "127.0.0.1", port: -1)
 }
 
 fn zones() -> dns.Authority! {

@@ -1,6 +1,6 @@
 #!/bin/sh
 # How many questions a second a server answers, BinX's and Go's in turns, asked by the
-# same program: bench/serve.sh. Ports 15310 and 15311 have to be free.
+# same program: bench/serve.sh. Ports 15310 to 15312 have to be free.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -17,8 +17,10 @@ sleep 1
 uptime
 for protocol in udp tcp; do
   for clients in 1 50; do
-    for port in 15310 15311; do
-      name=$([ $port = 15310 ] && echo binx || echo go)
+    for port in 15310 15312 15311; do
+      name=binx
+      [ $port = 15312 ] && name="binx, direct"
+      [ $port = 15311 ] && name=go
       echo "$protocol, $clients clients, $name: $("$out/load" ask $port $clients $protocol)"
     done
   done

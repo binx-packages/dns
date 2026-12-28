@@ -25,7 +25,7 @@ fn failure[T](answer: T!) -> String {
 }
 
 fn local(keys: List[dns.Key]) -> dns.Server {
-  dns.Server(address: "127.0.0.1", port: -1, workers: 1, keys: keys)
+  dns.Server(address: "127.0.0.1", port: -1, keys: keys)
 }
 
 fn test_transfers() -> ! {

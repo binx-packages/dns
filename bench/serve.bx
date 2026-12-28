@@ -1,18 +1,17 @@
 /*
-  serve: the server that serve.sh asks, with one record as Go's in go/load.
+  serve: the servers that serve.sh asks, with one record as Go's in go/load. The one on
+  port 15312 answers in the process that reads (`direct`).
 */
 
 import dns
 
 fn main() -> ! {
   let record = dns.record("www.example.test. 300 IN A 192.0.2.10")
-  let running = dns.serve(
-    dns.Server(address: "127.0.0.1", port: 15310),
-    fn(r: dns.Request) -> dns.Message! {
-      var m = r.message.reply(dns.NoError)
-      m.answers = [record]
-      m
-    },
-  )
-  running.wait()
+  let answer = fn(r: dns.Request) -> dns.Message! {
+    var m = r.message.reply(dns.NoError)
+    m.answers = [record]
+    m
+  }
+  dns.serve(dns.Server(address: "127.0.0.1", port: 15312, direct: true), answer)
+  dns.serve(dns.Server(address: "127.0.0.1", port: 15310), answer).wait()
 }

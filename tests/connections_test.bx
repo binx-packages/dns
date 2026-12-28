@@ -355,7 +355,7 @@ fn test_a_port_that_is_taken() -> ! {
   let taken = listen()
   let both = server.sockets("127.0.0.1", [taken.port, 0])
   assert(both.listener.port != taken.port)
-  assert_eq(both.socket.port(), both.listener.port)
+  assert_eq(both.socket.port, both.listener.port)
   both.socket.close()
   both.listener.close_listener()
   let why = failure(server.sockets("127.0.0.1", [taken.port]))

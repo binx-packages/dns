@@ -30,10 +30,10 @@ fn main() -> ! {
 binx add github.com/binx-packages/dns
 ```
 
-It uses the network, two files of the system (`/etc/resolv.conf` and `/etc/hosts`), and a little C, because BinX's `net` has no UDP yet. So your `binx.json` allows it that:
+It uses the network and two files of the system (`/etc/resolv.conf` and `/etc/hosts`). So your `binx.json` allows it that:
 
 ```json
-"permissions": { "dns": ["network", "files", "c"] }
+"permissions": { "dns": ["network", "files"] }
 ```
 
 It brings one other package, `ip`.
@@ -275,7 +275,7 @@ fn answer(r: dns.Request) -> dns.Message! {
 }
 ```
 
-A `Request` has the `message`, the `protocol`, the `client`'s address (over UDP and HTTPS) and the name of the `key` that signed it, already checked. When the function fails, the client hears `SERVFAIL`.
+A `Request` has the `message`, the `protocol`, the `client`'s address and the name of the `key` that signed it, already checked. When the function fails, the client hears `SERVFAIL`. Over UDP anybody can write another's address on a question, so who may do what goes by key, not by address.
 
 `dns.Server(...)`:
 
@@ -286,7 +286,7 @@ A `Request` has the `message`, the `protocol`, the `client`'s address (over UDP 
 | `cert`, `cert_key` | none | PEM files. With them it speaks TLS. For both, start two servers with the same function |
 | `keys` | `[]` | The keys that questions may be signed with |
 | `size` | 1232 | The largest answer over UDP. Longer ones are cut, and asked for again over TCP |
-| `workers` | half the cores | Processes that read questions over UDP |
+| `direct` | `false` | For a function that answers from memory, as `names.answer` does: over UDP it runs in the process that reads, which gives more answers a second. One that waits, for a database or another server, makes everybody wait |
 | `max_questions` | 10,000 | How many are answered at once. More are dropped |
 | `max_connections`, `idle` | 1000, 10,000 | How many connections, and how many milliseconds one may be silent |
 
@@ -445,14 +445,14 @@ So it reads short answers and zones faster than Go, and is slower with the other
 
 A server, asked by the same program (`bench/serve.sh`), in answers a second:
 
-| | dns (BinX) | miekg/dns |
-|---|---|---|
-| TCP, 50 clients | **112,000** | 103,000 |
-| TCP, 1 client | 31,000 | 31,000 |
-| UDP, 50 clients | 54,000 | **96,000** |
-| UDP, 1 client that waits for each answer | 600 | **26,000** |
+| | dns (BinX) | with `direct` | miekg/dns |
+|---|---|---|---|
+| UDP, 1 client that waits for each answer | 29,000 | **30,300** | 26,700 |
+| UDP, 50 clients | 70,900 | 86,900 | **89,900** |
+| TCP, 1 client | 30,900 | 30,900 | **32,100** |
+| TCP, 50 clients | 103,100 | **106,300** | 98,600 |
 
-The last line is the price of UDP without help from BinX's `net`: a quiet server looks for questions every millisecond, so an answer takes about 1.3 ms instead of 0.04. Over the internet, where a question travels for 10 ms or more, nobody notices; between two programs of one computer, take TCP.
+The average of two turns, and one turn differs from the next by up to 15%: take a difference below that as none. `direct` is for a function that answers from memory, as Go's does here. Without it each question has a process of its own, so that one that waits for a database holds nobody up.
 
 `bench/run.sh` and `bench/serve.sh` run them again.
 
@@ -462,14 +462,10 @@ The last line is the price of UDP without help from BinX's `net`: a quiet server
 
 Reading goes once over the bytes. Each name is checked and turned to text once, and the names that point to it take that text. Writing keeps a table of the names that it wrote, for the next ones to point to.
 
-UDP is in `c/udp.c`, 400 lines that open, send and receive and never wait longer than 0.2 ms; `asking/udp.bx` is the only file that calls it. When BinX's `net` gets UDP, only that file changes.
-
 ## Limits
 
 What this package doesn't do, and why:
 
-- **UDP isn't as quick as it could be.** BinX's `net` can't wait for a datagram, so the package looks for it: see [Speed](#speed). A server without questions uses under 1% of a core for it.
-- **No client's address over TCP and TLS.** BinX's `net` doesn't tell it: `Request.client` is `""` there. So who may copy or change a zone goes by key, not by address.
 - **TLS on one address offers no ALPN.** BinX's `tls` takes either an address or protocols. With `address: ""` it offers `dot`. Clients don't need it.
 - **HTTPS is HTTP/1.1.** BinX's `http` has no HTTP/2 for ordinary requests. Most public servers take both; BIND, and some public ones, take HTTP/2 only.
 - **No DNS over QUIC or HTTP/3**: BinX has neither.
