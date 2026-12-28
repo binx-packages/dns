@@ -1,0 +1,373 @@
+/*
+  fields: how the data of each kind of record is laid out, in one letter per field,
+  and what follows from it: the data as texts, and the texts as data. Zone files need
+  it for every kind; a message only for the rare ones, `Fields`.
+
+    1 2 4  a number of so many bytes      a q   an IPv4 or an IPv6 address
+    n      a name, N one that is never    s     a text of up to 255 bytes
+           shortened by a pointer         S     such texts until the end
+    x b    hex or base64 until the end    o     text until the end
+    X      hex, its length before it      w     a word, its length before it
+    H      base32, its length before it   Z     hex, its length in two bytes
+    t T    a kind; kinds as bits          d     a moment, 20261228120000
+    6 8 i  EUI-48, EUI-64, 64 bits        c g   the kind and algorithm of a CERT
+    L P V  LOC, APL, the settings of SVCB and HTTPS
+    I M R  IPSECKEY, AMTRELAY, HIP
+*/
+
+import base64
+import ip
+import messages.kinds.{kind_number, kind_text}
+import time
+import wire.{names, places, settings, spelling}
+
+// "" for a kind that has no text of its own.
+fn layout_of(number: Int) -> String {
+  match number {
+    1 -> "a"
+    28 -> "q"
+    2, 3, 4, 5, 7, 8, 9, 12 -> "n"
+    6 -> "nn44444"
+    14 -> "nn"
+    15 -> "2n"
+    13, 16, 20, 56, 99, 258, 261, 262, 263 -> "S"
+    17, 58 -> "NN"
+    18, 21, 36, 107 -> "2N"
+    19, 100 -> "s"
+    23, 39 -> "N"
+    24, 46 -> "t114dd2Nb"
+    25, 48, 57, 60 -> "211b"
+    26 -> "2NN"
+    27 -> "sss"
+    29 -> "L"
+    30, 47 -> "NT"
+    31, 32 -> "x"
+    33 -> "222N"
+    35 -> "22sssN"
+    37 -> "c2gb"
+    42 -> "P"
+    43, 59, 32768, 32769 -> "211x"
+    44 -> "11x"
+    45 -> "I"
+    49, 61 -> "b"
+    50 -> "112XHT"
+    51 -> "112X"
+    52, 53 -> "111x"
+    55 -> "R"
+    62 -> "42T"
+    63 -> "411x"
+    64, 65 -> "2NV"
+    66 -> "t12N"
+    101, 102 -> "4"
+    104, 106 -> "2i"
+    105 -> "2a"
+    108 -> "6"
+    109 -> "8"
+    249 -> "Ndd22ZZ"
+    256 -> "22o"
+    257 -> "1wo"
+    260 -> "M"
+    _ -> ""
+  }
+}
+
+// ================================================================ data to texts
+
+// The fields from `from` to `end` as texts, without quotes.
+fn read(d: Bytes, number: Int, layout: String, from: Int, end: Int) -> List[String]! {
+  var r = Reading(d, end, number, from)
+  for i in 0..layout.len() {
+    r = r.field(layout.byte(i))
+  }
+  if r.at != end {
+    r.wrong()?
+  }
+  r.out
+}
+
+private type Reading {
+  d: Bytes
+  end: Int
+  number: Int
+  at: Int
+  out: List[String] = []
+
+  fn wrong(self) -> ! {
+    Invalid("the data of a {kind_text(self.number)} record has the wrong length")
+  }
+
+  private fn need(self, size: Int) -> ! {
+    if self.at + size > self.end {
+      self.wrong()?
+    }
+  }
+
+  // The same with one more text, `size` bytes further.
+  private fn with(self, text: String, size: Int) -> Reading {
+    var r = self
+    r.out.push(text)
+    r.at += size
+    r
+  }
+
+  // The bytes from `skip` on.
+  private fn rest(self, skip: Int) -> Bytes {
+    self.d.slice(self.at + skip, self.end)
+  }
+
+  fn field(self, letter: Int) -> Reading! {
+    var r = self
+    let d = self.d
+    let at = self.at
+    match letter {
+      49 -> {
+        self.need(1)
+        self.with("{d.byte(at)}", 1)
+      }
+      50 -> {
+        self.need(2)
+        self.with("{d.uint16_be(at)}", 2)
+      }
+      52 -> {
+        self.need(4)
+        self.with("{d.uint32_be(at)}", 4)
+      }
+      110, 78 -> {
+        let after = names.end_of(d, at)
+        if after < 0 or after > self.end {
+          self.wrong()?
+        }
+        self.with(names.text_of(d, at), after - at)
+      }
+      97, 113 -> {
+        let size = letter == 97 ? 4 : 16
+        self.need(size)
+        self.with(ip.from_bytes(d.slice(at, at + size))?.text(), size)
+      }
+      // s, w
+      115, 119 -> {
+        self.need(1)
+        let size = 1 + d.byte(at)
+        self.need(size)
+        self.with(spelling.escape(d.slice(at + 1, at + size)), size)
+      }
+      83 -> {
+        while r.at < r.end {
+          r = r.field(115)
+        }
+        r
+      }
+      111 -> self.with(spelling.escape(self.rest(0)), self.end - at)
+      120 -> self.with(self.rest(0).hex(), self.end - at)
+      98 -> self.with(base64.encode(self.rest(0)), self.end - at)
+      88, 72, 90 -> {
+        let head = letter == 90 ? 2 : 1
+        self.need(head)
+        let size = head + (letter == 90 ? d.uint16_be(at) : d.byte(at))
+        self.need(size)
+        let bytes = d.slice(at + head, at + size)
+        self.with(bytes.len() == 0 ? "-" : (letter == 72 ? spelling.base32(bytes) : bytes.hex()), size)
+      }
+      116 -> {
+        self.need(2)
+        self.with(kind_text(d.uint16_be(at)), 2)
+      }
+      84 -> {
+        for kind in spelling.kinds(d, self.number, at, self.end) {
+          r.out.push(kind_text(kind))
+        }
+        r.at = self.end
+        r
+      }
+      100 -> {
+        self.need(4)
+        self.with(moment_text(d.uint32_be(at)), 4)
+      }
+      54, 56, 105 -> {
+        let size = letter == 54 ? 6 : 8
+        self.need(size)
+        self.with(spelling.pairs(d.slice(at, at + size), letter == 105), size)
+      }
+      99 -> {
+        self.need(2)
+        self.with(spelling.certificate(d.uint16_be(at)), 2)
+      }
+      103 -> {
+        self.need(1)
+        self.with(spelling.algorithm(d.byte(at)), 1)
+      }
+      _ -> {
+        let texts = match letter {
+          76 -> places.location(self.rest(0))
+          80 -> places.prefixes(self.rest(0))
+          86 -> settings.texts(self.rest(0))
+          73 -> places.ipsec(self.rest(0))
+          77 -> places.relay(self.rest(0))
+          _ -> places.host_identity(self.rest(0))
+        }
+        for t in texts {
+          r.out.push(t)
+        }
+        r.at = self.end
+        r
+      }
+    }
+  }
+}
+
+fn moment_text(seconds: Int) -> String {
+  time.from_unix(seconds).format("YYYYMMDDHHmmss")
+}
+
+// ================================================================ texts to data
+
+/*
+  The data that `texts` say, as it travels. A name without a dot at its end is below
+  `origin`, as in a zone file.
+*/
+fn write(texts: List[String], number: Int, layout: String, origin: String) -> Bytes! {
+  var w = Writing(texts, number, origin)
+  for i in 0..layout.len() {
+    w = w.field(layout.byte(i))
+  }
+  if w.at < texts.len() {
+    return Invalid("a {kind_text(number)} record has too many fields: \"{texts[w.at]}\" is left over")
+  }
+  w.out.to_bytes()
+}
+
+private type Writing {
+  texts: List[String]
+  number: Int
+  origin: String
+  at: Int = 0
+  out: List[Byte] = []
+
+  private fn next(self) -> String! {
+    if self.at >= self.texts.len() {
+      return Invalid("a {kind_text(self.number)} record needs more fields than {self.texts.len()}")
+    }
+    self.texts[self.at]
+  }
+
+  // The same with more bytes, and `taken` texts further.
+  private fn with(self, more: Bytes, taken: Int) -> Writing {
+    var w = self
+    w.out.append(more)
+    w.at += taken
+    w
+  }
+
+  // Everything that is left, without the spaces that a file may have in it.
+  private fn rest(self) -> String! {
+    let _ = self.next()
+    self.texts.slice(self.at, self.texts.len()).join("")
+  }
+
+  fn field(self, letter: Int) -> Writing! {
+    let left = self.texts.len() - self.at
+    match letter {
+      49, 50, 52 -> {
+        let text = self.next()
+        // The times of an SOA record may have units, as 1h30m.
+        let seconds = self.number == 6 and self.at > 2 ? spelling.seconds(text) : -1
+        self.with(spelling.number(seconds < 0 ? text : "{seconds}", letter - 48), 1)
+      }
+      110, 78 -> self.with(names.wire_of(names.absolute(self.next()?, self.origin)), 1)
+      97, 113 -> {
+        let address = ip.address(self.next()?)
+        if address.is_v4() != (letter == 97) or address.zone() != "" {
+          return Invalid("\"{address.text()}\" isn't an {letter == 97 ? "IPv4" : "IPv6"} address")
+        }
+        self.with(address.bytes(), 1)
+      }
+      115, 119 -> {
+        self.with(sized_text(self.next()?)?, 1)
+      }
+      83 -> {
+        let _ = self.next()
+        // All at once: a list that grew in `self` would be copied for each.
+        var all: List[Byte] = []
+        for text in self.texts.slice(self.at, self.texts.len()) {
+          all.append(sized_text(text)?)
+        }
+        self.with(all.to_bytes(), left)
+      }
+      111 -> self.with(spelling.unescape(self.next()?), 1)
+      120 -> left == 0 ? self : self.with(spelling.hex(self.rest()?), left)
+      98 -> left == 0 ? self : self.with(spelling.base64_bytes(self.rest()?), left)
+      88, 72, 90 -> {
+        let text = self.next()
+        let bytes = if text == "-" {
+          "".to_bytes()
+        } else if letter == 72 {
+          spelling.base32_bytes(text)?
+        } else {
+          spelling.hex(text)?
+        }
+        if letter != 90 and bytes.len() > 255 {
+          return Invalid("\"{text}\" is too long")
+        }
+        self.with(spelling.sized(bytes, letter == 90 ? 2 : 1), 1)
+      }
+      116 -> self.with(spelling.number("{kind(self.next()?)?}", 2), 1)
+      84 -> {
+        var numbers: List[Int] = []
+        for t in self.texts.slice(self.at, self.texts.len()) {
+          numbers.push(kind(t))
+        }
+        self.with(spelling.bitmap(numbers), left)
+      }
+      100 -> self.with(spelling.number("{moment(self.next()?)?}", 4), 1)
+      54, 56, 105 -> self.with(spelling.pair_bytes(self.next()?, letter), 1)
+      99 -> self.with(spelling.number("{spelling.certificate_number(self.next()?)}", 2), 1)
+      103 -> self.with(spelling.number("{spelling.algorithm_number(self.next()?)}", 1), 1)
+      _ -> {
+        let texts = self.texts.slice(self.at, self.texts.len())
+        let bytes = match letter {
+          76 -> places.location_bytes(texts)?
+          80 -> places.prefix_bytes(texts)?
+          86 -> settings.bytes(texts)?
+          73 -> places.ipsec_bytes(texts, self.origin)?
+          77 -> places.relay_bytes(texts, self.origin)?
+          _ -> places.host_identity_bytes(texts, self.origin)?
+        }
+        self.with(bytes, left)
+      }
+    }
+  }
+}
+
+private fn sized_text(text: String) -> Bytes! {
+  let bytes = spelling.unescape(text)
+  if bytes.len() > 255 {
+    return Invalid("a text has {bytes.len()} bytes, and it can have 255: write it in pieces")
+  }
+  spelling.sized(bytes, 1)
+}
+
+private fn kind(text: String) -> Int! {
+  let n = kind_number(text)
+  n < 0 ? Invalid("\"{text}\" isn't a kind of record") : n
+}
+
+// "20261228120000", or the seconds since 1970.
+fn moment(text: String) -> Int! {
+  let n = text.to_int() ?? -1
+  if text.len() != 14 {
+    if n < 0 or n > 0xffffffff {
+      return Invalid("\"{text}\" isn't a moment: write it as 20261228120000")
+    }
+    return n
+  }
+  if not spelling.is_digits(text) {
+    return Invalid("\"{text}\" isn't a moment: write it as 20261228120000")
+  }
+  let day = "{text.slice(0, 4)}-{text.slice(4, 6)}-{text.slice(6, 8)}"
+  let hour = "{text.slice(8, 10)}:{text.slice(10, 12)}:{text.slice(12, 14)}"
+  let t = time.parse("{day}T{hour}Z") catch _ {
+    return Invalid("\"{text}\" isn't a moment: write it as 20261228120000")
+  }
+  // 32 bits, which start again in 2106.
+  t.unix() & 0xffffffff
+}

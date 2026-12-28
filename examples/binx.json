@@ -1,0 +1,9 @@
+{
+  "name": "dns_examples",
+  "dependencies": {
+    "dns": ".."
+  },
+  "permissions": {
+    "dns": ["network", "files", "c"]
+  }
+}

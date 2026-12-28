@@ -1,0 +1,300 @@
+/*
+  places: the records whose text isn't one field after another: LOC (where on Earth),
+  APL (networks), IPSECKEY and AMTRELAY (a gateway of one of four sorts) and HIP.
+*/
+
+import base64
+import ip
+import wire.{names, spelling}
+
+// ================================================================ LOC
+
+// RFC 1876: degrees, minutes and seconds, the height and how exact it all is.
+fn location(d: Bytes) -> List[String]! {
+  if d.len() != 16 or d.byte(0) != 0 {
+    return Invalid("the data of a LOC record has the wrong length, or another version")
+  }
+  for i in 1..4 {
+    if d.byte(i) > 0x99 or d.byte(i) & 15 > 9 {
+      return Invalid("a size in a LOC record isn't a digit and its zeros")
+    }
+  }
+  if turned(d.uint32_be(4)) > 90 * 3_600_000 or turned(d.uint32_be(8)) > 180 * 3_600_000 {
+    return Invalid("a LOC record isn't a place on Earth")
+  }
+  var out: List[String] = []
+  for t in angle(d.uint32_be(4), "N", "S") {
+    out.push(t)
+  }
+  for t in angle(d.uint32_be(8), "E", "W") {
+    out.push(t)
+  }
+  let height = d.uint32_be(12) - 10_000_000
+  let size = height < 0 ? -height : height
+  let sign = height < 0 ? "-" : ""
+  out.push(size % 100 == 0 ? "{sign}{size / 100}m" : "{sign}{size / 100}.{two(size % 100)}m")
+  for i in 1..4 {
+    out.push("{meters(d.byte(i))}m")
+  }
+  out
+}
+
+// How far an angle is from its middle, 2^31, in thousandths of a second.
+private fn turned(n: Int) -> Int {
+  let from = n - (1 << 31)
+  from < 0 ? -from : from
+}
+
+private fn two(n: Int) -> String {
+  "{n}".pad_left(2, "0")
+}
+
+// Thousandths of a second from the equator or from Greenwich, which is 2^31.
+private fn angle(n: Int, after: String, before: String) -> List[String] {
+  let middle = 1 << 31
+  let size = turned(n)
+  let left = size % 60_000
+  let second = "{left / 1000}.{"{left % 1000}".pad_left(3, "0")}"
+  [two(size / 3_600_000), two(size / 60_000 % 60), second, n > middle ? after : before]
+}
+
+// Centimeters as one digit and how many zeros come after it.
+private fn meters(n: Int) -> String {
+  let digit = n >> 4
+  let zeros = n & 15
+  if zeros < 2 {
+    return "0.{two(zeros == 1 ? digit * 10 : digit)}"
+  }
+  "{digit}{"0".repeat(zeros - 2)}"
+}
+
+fn location_bytes(texts: List[String]) -> Bytes! {
+  var at = 0
+  var angles: List[Int] = []
+  for ends in [["N", "S"], ["E", "W"]] {
+    var parts = [0, 0, 0]
+    var i = 0
+    while at < texts.len() and i < 3 and not ends.contains(texts[at]) {
+      parts[i] = spelling.scaled(texts[at], i == 2 ? 3 : 0)
+      i += 1
+      at += 1
+    }
+    let most = ends[0] == "N" ? 90 : 180
+    let size = parts[0] * 3_600_000 + parts[1] * 60_000 + parts[2]
+    let wrong = parts[0] < 0 or parts[1] < 0 or parts[1] > 59 or parts[2] < 0 or parts[2] >= 60_000
+    if i == 0 or at >= texts.len() or not ends.contains(texts[at]) or wrong or size > most * 3_600_000 {
+      return Invalid("a LOC record says where like this: 45 30 0 N 73 34 0 W 30m")
+    }
+    angles.push((1 << 31) + (texts[at] == ends[0] ? size : -size))
+    at += 1
+  }
+  if at >= texts.len() or texts.len() - at > 4 {
+    return Invalid("a LOC record ends with a height and up to three sizes")
+  }
+  let height = without_unit(texts[at])
+  let below = height.starts_with("-")
+  let digits = spelling.scaled(below ? height.slice(1, height.len()) : height, 2)
+  let level = 10_000_000 + (below ? -digits : digits)
+  if digits < 0 or level < 0 or level > 0xffffffff {
+    return Invalid("\"{texts[at]}\" isn't a height in meters")
+  }
+  // The size, and how exact: 1 m, 10 km and 10 m when they aren't said.
+  var sizes: List[Byte] = [0, 0x12, 0x16, 0x13]
+  for i in at + 1..texts.len() {
+    var n = spelling.scaled(without_unit(texts[i]), 2)
+    if n < 0 or n > 9_000_000_000 {
+      return Invalid("\"{texts[i]}\" isn't a size in meters, up to 90000000")
+    }
+    var zeros = 0
+    while n > 9 {
+      n /= 10
+      zeros += 1
+    }
+    sizes[i - at] = n << 4 | zeros
+  }
+  sizes.append(spelling.bytes_of(angles[0], 4))
+  sizes.append(spelling.bytes_of(angles[1], 4))
+  sizes.append(spelling.bytes_of(level, 4))
+  sizes.to_bytes()
+}
+
+private fn without_unit(text: String) -> String {
+  text.ends_with("m") ? text.slice(0, text.len() - 1) : text
+}
+
+// ================================================================ APL
+
+// RFC 3123: "1:192.0.2.0/24", with a ! before one that is left out.
+fn prefixes(d: Bytes) -> List[String]! {
+  var out: List[String] = []
+  var at = 0
+  while at < d.len() {
+    let size = at + 4 <= d.len() ? d.byte(at + 3) & 127 : 255
+    let family = size < 255 ? d.uint16_be(at) : 0
+    let whole = family == 1 ? 4 : 16
+    if family < 1 or family > 2 or size > whole or at + 4 + size > d.len() or d.byte(at + 2) > whole * 8 {
+      return Invalid("the networks of an APL record are cut short, or of an unknown sort")
+    }
+    var bytes: List[Byte] = d.slice(at + 4, at + 4 + size).to_list()
+    while bytes.len() < whole {
+      bytes.push(0)
+    }
+    let mark = d.byte(at + 3) > 127 ? "!" : ""
+    out.push("{mark}{family}:{ip.from_bytes(bytes.to_bytes())?.text()}/{d.byte(at + 2)}")
+    at += 4 + size
+  }
+  out
+}
+
+fn prefix_bytes(texts: List[String]) -> Bytes! {
+  var out: List[Byte] = []
+  for text in texts {
+    let left_out = text.starts_with("!")
+    let rest = left_out ? text.slice(1, text.len()) : text
+    let v4 = rest.starts_with("1:")
+    if not v4 and not rest.starts_with("2:") {
+      return Invalid("\"{text}\" isn't a network of an APL record, like 1:192.0.2.0/24")
+    }
+    let parts = rest.slice(2, rest.len()).split("/")
+    let address = ip.address(parts[0])
+    let bits = parts.len() == 2 ? spelling.scaled(parts[1], 0) : -1
+    if address.is_v4() != v4 or bits < 0 or bits > address.size() {
+      return Invalid("\"{text}\" isn't a network of an APL record, like 1:192.0.2.0/24")
+    }
+    let bytes = address.bytes()
+    var size = bytes.len()
+    while size > 0 and bytes.byte(size - 1) == 0 {
+      size -= 1
+    }
+    for b in [0, v4 ? 1 : 2, bits, size | (left_out ? 128 : 0)] {
+      out.push(b)
+    }
+    out.append(bytes.slice(0, size))
+  }
+  out.to_bytes()
+}
+
+// ================================================================ gateways
+
+// The gateway of sort `sort` at `at`, and in a second text where it ends.
+private fn gateway(d: Bytes, sort: Int, at: Int) -> List[String]! {
+  let size = match sort {
+    0 -> 0
+    1 -> 4
+    2 -> 16
+    3 -> names.end_of(d, at) - at
+    _ -> -1
+  }
+  if size < 0 or at + size > d.len() {
+    return Invalid("the gateway of a record is cut short, or of an unknown sort")
+  }
+  let text = match sort {
+    0 -> "."
+    3 -> names.text_of(d, at)
+    _ -> ip.from_bytes(d.slice(at, at + size))?.text()
+  }
+  [text, "{at + size}"]
+}
+
+private fn gateway_bytes(sort: String, text: String, origin: String) -> Bytes! {
+  match sort {
+    "0" -> text == "." ? "".to_bytes() : Invalid("a record without a gateway says \".\"")
+    "3" -> names.wire_of(names.absolute(text, origin))
+    _ -> {
+      let address = ip.address(text)
+      if sort != (address.is_v4() ? "1" : "2") {
+        return Invalid("\"{text}\" isn't a gateway of sort {sort}: 0 is none, 1 IPv4, 2 IPv6, 3 a name")
+      }
+      address.bytes()
+    }
+  }
+}
+
+// RFC 4025: precedence, sort of gateway, algorithm, gateway, key.
+fn ipsec(d: Bytes) -> List[String]! {
+  if d.len() < 3 {
+    return Invalid("the data of an IPSECKEY record has the wrong length")
+  }
+  let to = gateway(d, d.byte(1), 3)
+  let key = d.slice(to[1].to_int() ?? 0, d.len())
+  var out = ["{d.byte(0)}", "{d.byte(1)}", "{d.byte(2)}", to[0]]
+  if key.len() > 0 {
+    out.push(base64.encode(key))
+  }
+  out
+}
+
+fn ipsec_bytes(texts: List[String], origin: String) -> Bytes! {
+  if texts.len() < 4 {
+    return Invalid("an IPSECKEY record has a precedence, a sort, an algorithm, a gateway and a key")
+  }
+  var out: List[Byte] = []
+  for i in 0..3 {
+    out.append(spelling.number(texts[i], 1)?)
+  }
+  out.append(gateway_bytes(texts[1], texts[3], origin)?)
+  out.append(spelling.base64_bytes(texts.slice(4, texts.len()).join(""))?)
+  out.to_bytes()
+}
+
+// RFC 8777: precedence, whether to ask it first, sort of relay, relay.
+fn relay(d: Bytes) -> List[String]! {
+  let to = d.len() < 2 ? ["", "-1"] : gateway(d, d.byte(1) & 127, 2)?
+  if to[1] != "{d.len()}" {
+    return Invalid("the data of an AMTRELAY record has the wrong length")
+  }
+  ["{d.byte(0)}", "{d.byte(1) >> 7}", "{d.byte(1) & 127}", to[0]]
+}
+
+fn relay_bytes(texts: List[String], origin: String) -> Bytes! {
+  if texts.len() != 4 or texts[1] != "0" and texts[1] != "1" {
+    return Invalid("an AMTRELAY record has a precedence, 0 or 1, a sort and a relay")
+  }
+  var out: List[Byte] = spelling.number(texts[0], 1)?.to_list()
+  let gateway = gateway_bytes(texts[2], texts[3], origin)
+  out.push(spelling.number(texts[2], 1)?.byte(0) | (texts[1] == "1" ? 128 : 0))
+  out.append(gateway)
+  out.to_bytes()
+}
+
+// ================================================================ HIP
+
+// RFC 8005: algorithm, tag, key and the servers where to meet.
+fn host_identity(d: Bytes) -> List[String]! {
+  let key_at = d.len() < 4 ? 0 : 4 + d.byte(0)
+  let after = key_at == 0 ? 0 : key_at + d.uint16_be(2)
+  if key_at == 0 or after > d.len() {
+    return Invalid("the data of a HIP record has the wrong length")
+  }
+  var out = ["{d.byte(1)}", d.slice(4, key_at).hex(), base64.encode(d.slice(key_at, after))]
+  var at = after
+  while at < d.len() {
+    let next = names.end_of(d, at)
+    if next < 0 {
+      return Invalid("a server's name in a HIP record is wrong")
+    }
+    out.push(names.text_of(d, at))
+    at = next
+  }
+  out
+}
+
+fn host_identity_bytes(texts: List[String], origin: String) -> Bytes! {
+  if texts.len() < 3 {
+    return Invalid("a HIP record has an algorithm, a tag, a key and names")
+  }
+  let tag = spelling.hex(texts[1])
+  let key = spelling.base64_bytes(texts[2])
+  if tag.len() > 255 or key.len() > 65535 {
+    return Invalid("the tag or the key of a HIP record is too long")
+  }
+  var out: List[Byte] = [tag.len()]
+  out.append(spelling.number(texts[0], 1)?)
+  out.append(spelling.bytes_of(key.len(), 2))
+  out.append(tag)
+  out.append(key)
+  for t in texts.slice(3, texts.len()) {
+    out.append(names.wire_of(names.absolute(t, origin))?)
+  }
+  out.to_bytes()
+}

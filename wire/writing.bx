@@ -1,0 +1,372 @@
+/*
+  writing: a `Message` as bytes. A name that was written before is only pointed to, as
+  in every DNS server: a small table remembers where each name and each end of a name
+  stands.
+*/
+
+import messages.data.{Data}
+import messages.edns.{Edns}
+import messages.message.{Message, Record}
+import wire.{data, names, pointing, spelling}
+
+// The most a message can have, since its length travels in two bytes.
+let LARGEST = 65535
+
+/*
+  The bytes of a message. Invalid when something in it can't be written: a name that
+  isn't one, a number that is too large, more than 65,535 bytes.
+*/
+fn write(m: Message, compress: Bool) -> Bytes! {
+  var w = Writer(out: List.filled(512, 0), compress: compress)
+  // Room for most messages at once.
+  w.out.truncate(0)
+  w.header(m)
+  for q in m.questions {
+    w.name(q.name, true)
+    w.two(q.kind_number())
+    w.two(q.class_value())
+  }
+  for r in m.answers {
+    w.record(r)
+  }
+  for r in m.authority {
+    w.record(r)
+  }
+  var signature: Record? = none
+  for r in m.additional {
+    // A signature is of everything before it.
+    match r.data {
+      TSIG(_) -> signature = r
+      _ -> w.record(r)
+    }
+  }
+  match m.edns {
+    some(e) -> w.edns(e, m.code_value() >> 4)
+    none -> {}
+  }
+  match signature {
+    some(r) -> w.record(r)
+    none -> {}
+  }
+  w.done()
+}
+
+/*
+  How many answers, records of the authority and additional ones fit in `most` bytes,
+  with the EDNS record and the signature that come after them.
+*/
+fn fitting(m: Message, most: Int) -> List[Int]! {
+  var tail = Writer(compress: false)
+  match m.edns {
+    some(e) -> tail.edns(e, 0)
+    none -> {}
+  }
+  for r in m.additional {
+    if r.data.number() == 250 {
+      tail.record(r)
+    }
+  }
+  let room = most - tail.done().len()
+
+  var w = Writer()
+  w.header(m)
+  for q in m.questions {
+    w.name(q.name, true)
+    w.four(0)
+  }
+  var counts = [0, 0, 0]
+  var full = false
+  for part in 0..3 {
+    for r in [m.answers, m.authority, m.additional][part] {
+      if not full and r.data.number() != 250 {
+        w.record(r)
+      }
+      full = full or w.out.len() > room
+      if not full {
+        counts[part] += 1
+      }
+    }
+  }
+  let _ = w.done()
+  counts
+}
+
+// How many bytes the data takes, more or less: to share records out over messages.
+fn size_about(data: Data) -> Int {
+  match data {
+    A(_) -> 4
+    AAAA(_) -> 16
+    _ -> match data_bytes(data) {
+      ok(b) -> b.len()
+      err(_) -> 0
+    }
+  }
+}
+
+// A record alone, as signatures take it: its data, without pointers.
+fn data_bytes(data: Data) -> Bytes! {
+  var w = Writer(compress: false)
+  w.data(data)
+  w.done()
+}
+
+type Writer {
+  out: List[Byte] = []
+  compress: Bool = true
+  // The first thing that went wrong.
+  private wrong: String = ""
+  // Where names stand: see `pointing`.
+  private table: List[Int] = []
+  // The first name, which comes into the table with the second.
+  private first_at: Int = -1
+  // The name before, which is nearly always the next one too.
+  private last: String = ""
+  private last_at: Int = -1
+  // The name of the record before, and where it stands.
+  private owner: String = ""
+  private owner_at: Int = -1
+  // The last name that was written whole, since its place takes no pointer.
+  private signer: String = ""
+
+  fn done(self) -> Bytes! {
+    if self.wrong != "" {
+      return Invalid(self.wrong)
+    }
+    if self.out.len() > LARGEST {
+      return Invalid("the message has {self.out.len()} bytes, and at most {LARGEST} fit")
+    }
+    self.out.to_bytes()
+  }
+
+  @cold
+  var fn fail(self, why: String) {
+    if self.wrong == "" {
+      self.wrong = why
+    }
+  }
+
+  // ================================================================ numbers
+
+  var fn one(self, n: Int) {
+    if n < 0 or n > 255 {
+      self.fail("{n} doesn't fit in a byte")
+    }
+    self.out.push(n & 255)
+  }
+
+  var fn two(self, n: Int) {
+    if n < 0 or n > 65535 {
+      self.fail("{n} doesn't fit in two bytes")
+    }
+    self.out.push(n >> 8 & 255)
+    self.out.push(n & 255)
+  }
+
+  var fn four(self, n: Int) {
+    if n < 0 or n > 0xffffffff {
+      self.fail("{n} doesn't fit in four bytes")
+    }
+    self.out = put_two_words(self.out, 0, n, 12)
+  }
+
+  // Bytes after their length in one byte.
+  private var fn short(self, bytes: Bytes) {
+    if bytes.len() > 255 {
+      self.fail("a text has {bytes.len()} bytes, and it can have 255")
+    }
+    self.out.push(bytes.len() & 255)
+    self.out.append(bytes)
+  }
+
+  // ================================================================ parts
+
+  var fn header(self, m: Message) {
+    if m.id < 0 or m.id > 65535 {
+      self.fail("the id {m.id} doesn't fit in two bytes")
+    }
+    let purpose = m.purpose_value()
+    if purpose < 0 or purpose > 15 {
+      self.fail("{purpose} isn't a purpose: they go from 0 to 15")
+    }
+    let code = m.code_value()
+    let has_edns = match m.edns {
+      some(_) -> true
+      none -> false
+    }
+    if code < 0 or code > (has_edns ? 4095 : 15) {
+      self.fail("the code {code} needs EDNS: without it they go from 0 to 15")
+    }
+    if self.wrong != "" {
+      return
+    }
+    let flags = (
+      flag(m.response, 15)
+      | purpose << 11
+      | flag(m.authoritative, 10)
+      | flag(m.truncated, 9)
+      | flag(m.recursion_desired, 8)
+      | flag(m.recursion_available, 7)
+      | flag(m.reserved, 6)
+      | flag(m.authentic, 5)
+      | flag(m.checking_disabled, 4)
+      | code & 15
+    )
+    let extra = m.additional.len() + (has_edns ? 1 : 0)
+    if (m.questions.len() | m.answers.len() | m.authority.len() | extra) > 65535 {
+      self.fail("a part of a message has at most 65535 records")
+    }
+    let counts = m.questions.len() << 48 | m.answers.len() << 32 | m.authority.len() << 16 | extra
+    self.out = put_two_words(self.out, m.id << 16 | flags, counts, 4)
+  }
+
+  var fn record(self, r: Record) {
+    let class = r.class_value()
+    if r.ttl < 0 or r.ttl > 0xffffffff or class < 0 or class > 65535 {
+      self.fail("the class or the time to live of {r.name} is too large")
+      return
+    }
+    // Where the name stands: here, after `name`, or -1 for a pointer to come.
+    var name_at = self.owner_at
+    if name_at < 0 or r.name != self.owner {
+      self.name(r.name, true)
+      name_at = -1
+      // `name` knows where it stands now, except for the root.
+      self.owner = r.name
+      self.owner_at = r.name == self.last ? self.last_at : -1
+    }
+    match r.data {
+      A(address) -> {
+        let n = spelling.v4(address)
+        if n >= 0 {
+          // Pointer, kind, class and time to live; then the length and the address.
+          let pointer = name_at < 0 ? 0 : 0xc000 | name_at
+          let first = pointer << 48 | 1 << 32 | class << 16 | r.ttl >> 16
+          self.out = put_two_words(self.out, first, (r.ttl & 0xffff) << 48 | 4 << 32 | n, name_at < 0 ? 2 : 0)
+          return
+        }
+      }
+      _ -> {}
+    }
+    self.head(name_at, r.data.number(), class, r.ttl)
+    let from = self.out.len() - 2
+    self.data(r.data)
+    self.size_at(from)
+  }
+
+  // A pointer to a name when there's one, the head of a record and room for its length.
+  private var fn head(self, name_at: Int, number: Int, class: Int, ttl: Int) {
+    let first = (0xc000 | name_at) << 16 | number
+    self.out = put_two_words(self.out, first, class << 48 | ttl << 16, name_at < 0 ? 6 : 4)
+  }
+
+  // Writes how many bytes came after the two at `from`.
+  private var fn size_at(self, from: Int) {
+    let size = self.out.len() - from - 2
+    if size > 65535 {
+      self.fail("a record's data has {size} bytes, and at most 65535 fit")
+    }
+    self.out[from] = size >> 8 & 255
+    self.out[from + 1] = size & 255
+  }
+
+  var fn edns(self, e: Edns, high_code: Int) {
+    if e.size < 0 or e.size > 65535 {
+      self.fail("{e.size} doesn't fit in two bytes")
+    }
+    if e.version < 0 or e.version > 255 {
+      self.fail("{e.version} doesn't fit in a byte")
+    }
+    let flags = e.flags & 0x7fff | flag(e.dnssec, 15)
+    self.out.push(0)
+    // Its size, code, version and flags are where a record has its class and time to live.
+    self.head(-1, 41, e.size, (high_code & 255) << 24 | e.version << 16 | flags)
+    if e.options.len() == 0 {
+      return
+    }
+    let from = self.out.len() - 2
+    for o in e.options {
+      self.two(o.number)
+      self.two(o.data.len())
+      self.out.append(o.data)
+    }
+    self.size_at(from)
+  }
+
+  // ================================================================ names
+
+  /*
+    A name, or a pointer to one that stands in the message already. `may_point`: only
+    the kinds of records from 1987 may have pointers in their data (RFC 3597).
+  */
+  var fn name(self, text: String, may_point: Bool) {
+    if self.last_at >= 0 and may_point and text == self.last {
+      self.out.push(192 | self.last_at >> 8)
+      self.out.push(self.last_at & 255)
+      return
+    }
+    let at = self.out.len()
+    self.out.push(0)
+    self.out.append(text.to_bytes())
+    self.out = names.shaped(self.out, at)
+    if self.out[self.out.len() - 1] == 64 {
+      // With a \, or the root, or wrong.
+      self.out.truncate(at)
+      self.out = names.put(self.out, text)
+    }
+    if self.out[self.out.len() - 1] == 64 {
+      match names.wire_of(text) {
+        ok(_) -> {}
+        err(e) -> self.fail(e.message)
+      }
+      return
+    }
+    if not self.compress or self.out.len() - at == 1 {
+      return
+    }
+    if not may_point {
+      // The signer of each signature is the same one, and known since the first.
+      if text == self.signer {
+        return
+      }
+      self.signer = text
+    }
+    if self.first_at < 0 {
+      // One name needs no table.
+      self.first_at = at
+      self.last = text
+      self.last_at = at
+      return
+    }
+    if self.table.len() == 0 {
+      self.table = pointing.point(self.table, self.out, self.first_at)
+    }
+    self.table = pointing.point(self.table, self.out, at)
+    // Everything from the label at `cut` on stands at `to` already.
+    let cut = pointing.cut(self.table)
+    let to = pointing.target(self.table)
+    if may_point and to >= 0 {
+      self.out[cut] = 192 | to >> 8
+      self.out[cut + 1] = to & 255
+      self.out.truncate(cut + 2)
+    }
+    let stands = cut == at and to >= 0 ? to : at
+    if stands < 0x4000 {
+      self.last = text
+      self.last_at = stands
+    }
+  }
+}
+
+@inline
+private fn flag(on: Bool, bit: Int) -> Int {
+  on ? 1 << bit : 0
+}
+
+// The bytes of `a` and after them those of `b`, without the first `skip`.
+private fn put_two_words(before: List[Byte], a: Int, b: Int, skip: Int) -> List[Byte] {
+  var out = before
+  for i in skip..16 {
+    out.push((i < 8 ? a : b) >> 56 - 8 * (i & 7) & 255)
+  }
+  out
+}

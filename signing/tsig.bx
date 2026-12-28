@@ -1,0 +1,237 @@
+/*
+  tsig: messages signed with a secret that both sides know (RFC 8945): for zone
+  transfers and updates.
+*/
+
+import base64
+import crypto
+import messages.data.{Tsig}
+import messages.domains
+import messages.kinds
+import messages.message.{Message, Record}
+import wire.{names, reading, writing}
+
+enum Mac {
+  HmacSha256 = "hmac-sha256"
+  HmacSha384 = "hmac-sha384"
+  HmacSha512 = "hmac-sha512"
+  // Only for a server that knows nothing newer.
+  HmacSha1 = "hmac-sha1"
+  HmacMd5 = "hmac-md5.sig-alg.reg.int"
+
+  fn sum(self, secret: Bytes, data: Bytes) -> Bytes {
+    match self {
+      HmacSha256 -> crypto.hmac_sha256(secret, data)
+      HmacSha384 -> crypto.hmac_sha384(secret, data)
+      HmacSha512 -> crypto.hmac_sha512(secret, data)
+      HmacSha1 -> crypto.hmac_sha1(secret, data)
+      HmacMd5 -> crypto.hmac_md5(secret, data)
+    }
+  }
+}
+
+type Key {
+  // Both sides call it the same: "transfer.example.com.".
+  name: String
+  private secret: Bytes
+  algorithm: Mac = HmacSha256
+  // How many seconds the two clocks may differ.
+  fudge: Int = 300
+}
+
+// A key from its name and its secret in base64, as `tsig-keygen` writes it.
+fn key(name: String, secret: String, algorithm: Mac) -> Key! {
+  match base64.decode(secret) {
+    some(b) -> b.len() == 0 ? Invalid("the secret of the key is empty") : Key(domains.full(name)?, b, algorithm)
+    none -> Invalid("the secret of the key isn't base64")
+  }
+}
+
+/*
+  Messages of one exchange, signed or checked one after the other: each one's signature
+  counts for the next. The first is the question; every message of an answer follows.
+*/
+type Session {
+  key: Key
+  // The signature before, and what came since without one.
+  mac: Bytes = "".to_bytes()
+  between: List[Bytes] = []
+  // Whether an answer has begun: from its second message on, only the time is signed
+  // beside it.
+  begun: Bool = false
+
+  // The message with its signature. `at` is now, in seconds since 1970.
+  fn sign(self, m: Message, at: Int) -> Signed! {
+    self.sign_with(m, at, 0)
+  }
+
+  // The same with an error for the other side: 18 says that its clock is wrong.
+  fn sign_with(self, m: Message, at: Int, error: Int) -> Signed! {
+    var moment: List[Byte] = []
+    if error == 18 {
+      moment = [0, 0, at >> 24 & 255, at >> 16 & 255, at >> 8 & 255, at & 255]
+    }
+    var tsig = Tsig(
+      algorithm: "{self.key.algorithm}.",
+      signed: at,
+      fudge: self.key.fudge,
+      mac: "".to_bytes(),
+      original_id: m.id,
+      error: error,
+      other: moment.to_bytes(),
+    )
+    tsig.mac = self.key.algorithm.sum(self.key.secret, self.signed_part(writing.write(m, true)?, tsig)?)
+    var whole = m
+    whole.additional.push(Record(self.key.name, data.TSIG(tsig), 0, kinds.ClassANY))
+    Signed(writing.write(whole, true)?, self.after(tsig.mac, m.response))
+  }
+
+  private fn after(self, mac: Bytes, begun: Bool) -> Session {
+    Session(self.key, mac, [], begun)
+  }
+
+  private fn signed_part(self, message: Bytes, tsig: Tsig) -> Bytes! {
+    var w = writing.Writer(compress: false)
+    if self.mac.len() > 0 {
+      w.two(self.mac.len())
+      w.out.append(self.mac)
+    }
+    for b in self.between {
+      w.out.append(b)
+    }
+    w.out.append(message)
+    if not self.begun {
+      w.name(self.key.name.lower(), false)
+      w.two(255)
+      w.four(0)
+      w.name(tsig.algorithm.lower(), false)
+    }
+    w.two(tsig.signed >> 32)
+    w.four(tsig.signed & 0xffffffff)
+    w.two(tsig.fudge)
+    if not self.begun {
+      w.two(tsig.error)
+      w.two(tsig.other.len())
+      w.out.append(tsig.other)
+    }
+    // Longer than a message may be, so not through `done`.
+    w.out.to_bytes()
+  }
+
+  /*
+    The message of these bytes, when its signature is right. Unauthorized says what's
+    wrong with it: another key, another secret, a clock that differs too much. Of an
+    answer in many messages some may have no signature (RFC 8945, 5.3.1): `signed` says
+    so, and the last one must have one.
+  */
+  fn check(self, bytes: Bytes, at: Int) -> Checked! {
+    let m = reading.read(bytes, false)
+    let tsig = match signature(m) {
+      some(t) -> t
+      none -> {
+        if not self.begun or self.between.len() >= 99 {
+          return Unauthorized("the message isn't signed")
+        }
+        var next = self
+        next.between.push(bytes)
+        return Checked(m, next, false)
+      }
+    }
+    let last = m.additional[m.additional.len() - 1]
+    if not domains.same(last.name, self.key.name) or not domains.same(tsig.algorithm, "{self.key.algorithm}") {
+      return Unauthorized("the message is signed with the key {last.name} and {tsig.algorithm}")
+    }
+    if tsig.mac.len() == 0 {
+      return Unauthorized("the other side refused the signature: {refusal(tsig.error)}")
+    }
+
+    // The message as it was signed: without its last record, with its first id.
+    var plain: List[Byte] = bytes.slice(0, last_record(bytes)).to_list()
+    let more = bytes.uint16_be(10) - 1
+    plain[0] = tsig.original_id >> 8
+    plain[1] = tsig.original_id & 255
+    plain[10] = more >> 8
+    plain[11] = more & 255
+    let mine = self.key.algorithm.sum(self.key.secret, self.signed_part(plain.to_bytes(), tsig)?)
+    if not crypto.equal(mine, tsig.mac) {
+      return Unauthorized("the signature of the message is wrong")
+    }
+    if tsig.error != 0 {
+      return Unauthorized("the other side refused the signature: {refusal(tsig.error)}")
+    }
+    let late = at - tsig.signed
+    if late > tsig.fudge or -late > tsig.fudge {
+      return Unauthorized("the message was signed {late < 0 ? -late : late} seconds {late < 0 ? "from now" : "ago"}: one of the two clocks is wrong")
+    }
+    var clean = m
+    let _ = clean.additional.pop()
+    Checked(clean, self.after(tsig.mac, m.response), true)
+  }
+}
+
+// Bytes to send, and the session after them.
+type Signed {
+  bytes: Bytes
+  session: Session
+}
+
+// A message whose signature is right, or, in the middle of an answer, one without any.
+type Checked {
+  message: Message
+  session: Session
+  signed: Bool
+}
+
+// The answer to a message whose signature isn't right: without one of its own, since
+// there is no key that both sides know (RFC 8945, 5.3.2).
+fn unsigned_refusal(question: Message, asked: Tsig, error: Int) -> Message {
+  let last = question.additional[question.additional.len() - 1]
+  let tsig = Tsig(
+    algorithm: asked.algorithm,
+    signed: asked.signed,
+    fudge: asked.fudge,
+    mac: "".to_bytes(),
+    original_id: question.id,
+    error: error,
+    other: "".to_bytes(),
+  )
+  var out = question.reply(kinds.NotAuth)
+  out.additional = [Record(last.name, data.TSIG(tsig), 0, kinds.ClassANY)]
+  out
+}
+
+fn refusal(error: Int) -> String {
+  match error {
+    16 -> "it's wrong (BADSIG)"
+    17 -> "it doesn't know the key (BADKEY)"
+    18 -> "the clocks differ too much (BADTIME)"
+    22 -> "it's too short (BADTRUNC)"
+    _ -> "the error {error}"
+  }
+}
+
+// The signature of a message: its last record, or `none`.
+fn signature(m: Message) -> Tsig? {
+  match m.additional.last() {
+    some(r) -> match r.data {
+      TSIG(t) -> t
+      _ -> none
+    }
+    none -> none
+  }
+}
+
+// Where the last record of a message that was read starts.
+private fn last_record(d: Bytes) -> Int {
+  var at = 12
+  for _ in 0..d.uint16_be(4) {
+    at = names.end_of(d, at) + 4
+  }
+  var start = at
+  for _ in 0..d.uint16_be(6) + d.uint16_be(8) + d.uint16_be(10) {
+    start = at
+    at = names.end_of(d, at) + 8
+    at += 2 + d.uint16_be(at)
+  }
+  start
+}

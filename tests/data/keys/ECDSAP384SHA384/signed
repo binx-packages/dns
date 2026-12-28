@@ -1,0 +1,203 @@
+; File written on Mon Dec 28 20:55:54 2026
+; dnssec-signzone version 9.20.32
+keys.test.		3600	IN SOA	ns1.keys.test. hostmaster.keys.test. (
+					1          ; serial
+					7200       ; refresh (2 hours)
+					3600       ; retry (1 hour)
+					1209600    ; expire (2 weeks)
+					600        ; minimum (10 minutes)
+					)
+			3600	RRSIG	SOA 14 2 3600 (
+					20360101000000 20260101000000 60227 keys.test.
+					o83v1YNqpesZ03pI9eveJpsiYFZCsMn293+b
+					Ax9TyqLpR9E3L+qL4dtsh46cGmo+IsO0alaQ
+					X+WpkGRdHRua2VjMT7J02EiqLJo5BLZ3eIwW
+					ckN2sRlC4IGgX/xF7EDc )
+			3600	NS	ns1.keys.test.
+			3600	RRSIG	NS 14 2 3600 (
+					20360101000000 20260101000000 60227 keys.test.
+					h6a0F0MS86+p69GBmF/Ajag7NRRaWPWHzoL0
+					G1SLBQJyqXS2s9B6tzTjWThRCOkgXBJ5lgDV
+					EP2R7bPDv6LusWP7gCj0OhwPqn01HkEk7l7F
+					WHgtqBHwhLrdAGyCO9eA )
+			3600	MX	10 Mail.keys.test.
+			3600	RRSIG	MX 14 2 3600 (
+					20360101000000 20260101000000 60227 keys.test.
+					dnTTSlbkcTtZWhj50tG+1vZucBwwxMTZpcDs
+					sP1EiAuKRuHB5vt+xmkOGzikVNyWddWi7/K8
+					q8NIpNnD8TU9qXnhMugMBgjKHoSf1QG8W3a1
+					YQXgY0xZSUmrMUymGDYs )
+			600	NSEC	*.keys.test. NS SOA MX RRSIG NSEC DNSKEY
+			600	RRSIG	NSEC 14 2 600 (
+					20360101000000 20260101000000 60227 keys.test.
+					pUTyVy14c+i3P0GrorPdl5HvquQpgdi1B1bX
+					C2oOu7PROv8zqn/fCyXSc7iCSNESHy0dzPUO
+					aeXndnGHCkIxadE9gei20Nu6KwW0PDvm1Shc
+					A6H83HAj3Cc2faBAH6BS )
+			3600	DNSKEY	257 3 14 (
+					dRYJCVBHnedonv1Z5x6wL7QWH1yevPfIvbkU
+					WZ+w4mVjzgmdQGEkKVS8GD+84be8jtIqU1B1
+					SqUOlACWaHmpnsTjGhP0/WUW07BcsFfCyMEm
+					BG3HSSHOVG4yrYgrcRoN
+					) ; KSK; alg = ECDSAP384SHA384 ; key id = 60227
+			3600	RRSIG	DNSKEY 14 2 3600 (
+					20360101000000 20260101000000 60227 keys.test.
+					kfBgnJNssFctUpIUN0GeDZyPLGpAXUjo6GsJ
+					fy5QoTn5EchIpCEEsHbsQJaPA9/wXUh3ZJvC
+					nn4hiEyI1eEAENJdvSPjJVDS26Ima2yvueZ2
+					vB9RZE5NtaXNste89pD5 )
+*.keys.test.		3600	IN TXT	"any" "name"
+			3600	RRSIG	TXT 14 2 3600 (
+					20360101000000 20260101000000 60227 keys.test.
+					SAyS9jVFIl1TaqO995ILW5skT5zbZzBHUt94
+					yU/dtUZCZqPJYmzPkm/ub+iYr8qtSbId2Bhm
+					Zy7J7GqycmoZavwmp7Mf/j9OsD37+TPQAAmu
+					PIFrZFRwMGOywU1hCbPW )
+			600	NSEC	_x._tcp.keys.test. TXT RRSIG NSEC
+			600	RRSIG	NSEC 14 2 600 (
+					20360101000000 20260101000000 60227 keys.test.
+					ICZqFe9YuU/NWfu1DuRa6xVe8zCwGb5PN+Cm
+					x3ifNflBu2A2NqYLlDQnKEQFwVyAWGcLl1dc
+					KiOQPLyHAwMZP38RmaNisISAvVhPuzbY1wwT
+					B/dpuTg/UNks8NsHaLHp )
+_x._tcp.keys.test.	3600	IN SRV	1 2 3 Mail.keys.test.
+			3600	RRSIG	SRV 14 4 3600 (
+					20360101000000 20260101000000 60227 keys.test.
+					7/Op6FJjwped6JogQzMYfYJejDz03ryqPsKv
+					BnWX22xfkFLS0AWUM5BSvBPdoQ5LZQrRbpZ4
+					mjtnAHI+HDO+G64fH9kX3F5iYyfOV2sM1T2A
+					lmDzMWobIZ/tKAvZADb+ )
+			600	NSEC	afsdb.keys.test. SRV RRSIG NSEC
+			600	RRSIG	NSEC 14 4 600 (
+					20360101000000 20260101000000 60227 keys.test.
+					H5xJx461Jpay+GbgnrRMXyvOPLmI8zOgKr4w
+					Gq/4zyPyZDBVJ3WrIQZJg0Ki2I6bmiUI51p+
+					0l0TwLIuIEvFl4mMu12t+O2kcUHMTwz8J71z
+					FxEpRz6PQbICJmgo+db7 )
+afsdb.keys.test.	3600	IN AFSDB 1 Mail.keys.test.
+			3600	RRSIG	AFSDB 14 3 3600 (
+					20360101000000 20260101000000 60227 keys.test.
+					/hthv/ebHj/f7v1AUoTEPiUip+ZYeoWB3wBm
+					lkV9PwAdBEq7IVwHwBm7XTJZZ9Sg74C5Aj3r
+					VzRae8PlUCsgQBTHe2Isk4uofR4S8CIDfF/U
+					UKiffxO/icrNS1rf31IH )
+			600	NSEC	kx.keys.test. AFSDB RRSIG NSEC
+			600	RRSIG	NSEC 14 3 600 (
+					20360101000000 20260101000000 60227 keys.test.
+					KkI5oQDM5JiJm/2dSXX0hJnBIaudYEcnjufm
+					0ol0wfJbB4I2mkuZK8ETKbWJP7AdED5rk4UR
+					5oPUmZlb+GpcwjiKroljFUSycNwOSL+wBdJs
+					kLlka96VFioIj9+KJyTW )
+kx.keys.test.		3600	IN KX	5 Mail.keys.test.
+			3600	RRSIG	KX 14 3 3600 (
+					20360101000000 20260101000000 60227 keys.test.
+					p98zaDHkjSNd553pjFmflXSMlr/xvPaURRCc
+					CgEaB9/zPnF7XnW/nUe23LD7yPLxyEQN/9Bt
+					/1IjNO00OmiC9RvW3b9us8H3cEaTFL48CfqI
+					4EHZMnoBqD0s+Rb8MXeM )
+			600	NSEC	lp.keys.test. KX RRSIG NSEC
+			600	RRSIG	NSEC 14 3 600 (
+					20360101000000 20260101000000 60227 keys.test.
+					yPAD9RcMqvmQqhA9nnN/p1+MgcI8XQHQrNQ0
+					sUFbDBYO904pEHKFl/lrhQ3HJ0XaFTX9oXQj
+					WmGBMlvB2AWa5n/l6YaQ0AT+c+lPofw+kPF8
+					2qgSI7zlbP4ORBSXcz14 )
+lp.keys.test.		600	IN NSEC	Mail.keys.test. RRSIG NSEC LP
+			600	RRSIG	NSEC 14 3 600 (
+					20360101000000 20260101000000 60227 keys.test.
+					qqsHvFSrcrfuyhJdyOTQzt/E29sIBqGUMaWy
+					UZhjFJgIAHUhrZQ6n1y8ZXfOXRT1xblbJBXp
+					QeLTjf/xd+F7fsG8xmJSEUBUvYf7RtP1O2fX
+					eWuGjflah6FLE6DoJxQF )
+			3600	LP	5 Mail.keys.test.
+			3600	RRSIG	LP 14 3 3600 (
+					20360101000000 20260101000000 60227 keys.test.
+					Tz36207RW+hOGpjssn77jym66ALyIPLn0Als
+					KxM97gkkK0xAaFRw2vwxWy0lh67A39mgeRXF
+					t9a8NTCU0LFdGI4unmcYYdl1P7XMzZN+YRVE
+					xUq/Ch4ksRE4ufCgk5kf )
+Mail.keys.test.		3600	IN A	192.0.2.2
+			3600	IN A	192.0.2.3
+			3600	RRSIG	A 14 3 3600 (
+					20360101000000 20260101000000 60227 keys.test.
+					skO+atfXbEcw+0PN/MgLOurPIyYRiqiJUSVl
+					0rcRWBOiuu0OBXN5Bmr4hM60wJodYTAWB/sN
+					hAoOhXjkNcUGd1MIwcW8xNJJAwFm5RGORz6d
+					x12yCv89Q8ZNaBa5wn/k )
+			600	NSEC	naptr.keys.test. A RRSIG NSEC
+			600	RRSIG	NSEC 14 3 600 (
+					20360101000000 20260101000000 60227 keys.test.
+					LAgNRaGQO8XWN5hBahffVOpohjIOvuTgaMZP
+					WLxcKX6ZCbTY/E2rhPmpMGdfz1FlIlMZgFUa
+					8bp8ODIswrVdm1NLQyKVCiFFIGRcmDgFXaj7
+					ZKvKA0HvGVew1cAomn/q )
+naptr.keys.test.	3600	IN NAPTR 100 50 "s" "SIP+D2U" "" _SIP._udp.keys.test.
+			3600	RRSIG	NAPTR 14 3 3600 (
+					20360101000000 20260101000000 60227 keys.test.
+					AnVbv5cHH4LLt2XsZjOUl9YsTqzylPzxaW90
+					tHwv0qbhMrFZIdODgygKPq5oFu/pdqW8Bs/N
+					pbo6eDX09Odpj9VHZLujrPjzSHfZ1vW+WObc
+					w2tW2liOtSN73lJk/8q/ )
+			600	NSEC	ns1.keys.test. NAPTR RRSIG NSEC
+			600	RRSIG	NSEC 14 3 600 (
+					20360101000000 20260101000000 60227 keys.test.
+					ZtgKE6vVTTtnc2AGqCJCmvHIxgfmLJQ3wuho
+					ibWnrSXtEoxexYoltveUcu8dVQ0UNsYKXipa
+					1hKZSfFmo7aa0MqJgtP7xHeU4JtfvR9U3h/J
+					iJUr21n6ZhG0UcUSaZRh )
+ns1.keys.test.		3600	IN A	192.0.2.1
+			3600	RRSIG	A 14 3 3600 (
+					20360101000000 20260101000000 60227 keys.test.
+					PV4/D1MXtU2vWi3ingWaRB3JsjVA3e4PceLp
+					zarxmntHfwLMSo42U7tJQNnl1SOpdsgikmye
+					SqAjeUSoZJpWBTB9sBT8CDiD3qJHNnAqoaSS
+					2E/P7pF4phrkCcAZwr93 )
+			600	NSEC	ptr.keys.test. A RRSIG NSEC
+			600	RRSIG	NSEC 14 3 600 (
+					20360101000000 20260101000000 60227 keys.test.
+					Il1yZm4DNIINVAFYFRnLuD5d+qHbH6trl7WT
+					lZO9dF4v19kPOS8FyKp4QEqVyYMyP4RryntP
+					YwcDDPY/xR/TztUPMEx/c8lpxnRPF6jrV2/X
+					90Yfav4FLnLnMY4AsDB9 )
+ptr.keys.test.		3600	IN PTR	Mail.keys.test.
+			3600	RRSIG	PTR 14 3 3600 (
+					20360101000000 20260101000000 60227 keys.test.
+					0mjmFprJXu+xJaRYd75lB2l0Jl+WyP8kIIg/
+					roxXBHaFq8RhZtnhZ2pGiNAhRBqQMfCZt/gt
+					WEe9QRXeMAXWwLT0RfFboZwpM3LZjGrfMWJw
+					ghuZlxFog/5IpyEZKIlt )
+			600	NSEC	rp.keys.test. PTR RRSIG NSEC
+			600	RRSIG	NSEC 14 3 600 (
+					20360101000000 20260101000000 60227 keys.test.
+					LBNxT/BU5WGvjSUrGlWXuQ4r6Fs8KqfWKLkl
+					7eh+L0IfndAnupEgX+vEbiR3WiHGfzh6Wx7L
+					FKE3TexLRxYs0pzfPhUjOOWbpv75DbabpxxG
+					P/Ghh410CKiMOGqtQFnr )
+rp.keys.test.		3600	IN RP	Admin.keys.test. Mail.keys.test.
+			3600	RRSIG	RP 14 3 3600 (
+					20360101000000 20260101000000 60227 keys.test.
+					oVoFqxZGZnmaeunjcIaxgq6Y5NqtTUe65zNy
+					gn4vHHB+oljgasSWdITQQgghUbuWUPTpJ6kj
+					gDLQsgrE73Xy0eCGNwOvvDm7GBTbNi1cTWO2
+					/hGbLlflK3mUnR8cL2Qr )
+			600	NSEC	www.keys.test. RP RRSIG NSEC
+			600	RRSIG	NSEC 14 3 600 (
+					20360101000000 20260101000000 60227 keys.test.
+					C5FpFJueA00dT9k+xLESzO1kkTDq/xxsB+FK
+					PNfD4TZUzemvg5w+J64CQbBy932eEPuMfbHO
+					RXuxXR+TuXxfTip464E88X8qQz/QSDBGD1/v
+					r5a2B+HBm8YSbQWZ/QrV )
+www.keys.test.		3600	IN CNAME Mail.keys.test.
+			3600	RRSIG	CNAME 14 3 3600 (
+					20360101000000 20260101000000 60227 keys.test.
+					ruwksIuL5JKZ6e6XvnHaFXJXC/zA4vqgaLnG
+					sJEzXEqIOsa2iU2oHKYz46EtMpxtnKzYSPuB
+					ed20ydJpofY6afPfyHqR59INyPspBnmO0hTg
+					lS1c7FHbTSXOu7aObiJ3 )
+			600	NSEC	keys.test. CNAME RRSIG NSEC
+			600	RRSIG	NSEC 14 3 600 (
+					20360101000000 20260101000000 60227 keys.test.
+					WGDOBWmVFa2v3aO6lh9l1utQX2dyTG7CTFqE
+					8vc/uTk+oDvPW2mJeQ1DOn3i4vmNhjM1kVob
+					kRSj7Cvt5pAA9yN2GNSOBHbibA3fuQpZ3Uht
+					ZyZLpgOiYVsDwLt1fS2z )

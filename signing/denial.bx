@@ -1,0 +1,253 @@
+/*
+  denial: what NSEC and NSEC3 records prove (RFC 4035, 5.4, RFC 5155, 8, and RFC 6840,
+  4): that a name doesn't exist, or that it has no record of some kind. Their own
+  signatures are checked before.
+*/
+
+import messages.domains
+import messages.message.{Record}
+import signing.hashing
+import wire.{names, spelling}
+
+enum Denial {
+  // There's no such name.
+  NoName
+  // The name is there, and has no record of that kind.
+  NoKind
+  // The name may be in a part that isn't signed: nothing can be said about it.
+  Unsigned
+  // The records don't prove it.
+  Unproven
+}
+
+// More rounds than this aren't calculated: the zone then counts as not signed (RFC
+// 9276, 3.2).
+let MAX_ROUNDS = 100
+
+fn denial(name: String, kind: Int, zone: String, records: List[Record]) -> Denial {
+  for r in records {
+    match r.data {
+      NSEC3(_) -> return by_hashes(name, kind, zone, records)
+      _ -> {}
+    }
+  }
+  by_names(name, kind, records)
+}
+
+// Whether the records prove that there's no such name; a `*` may still answer for it.
+fn covers(name: String, zone: String, records: List[Record]) -> Bool {
+  for r in records {
+    match r.data {
+      NSEC(next, kinds) -> {
+        if between(r.name, next, name) and not is_cut_above(r.name, kinds, name) {
+          return true
+        }
+      }
+      _ -> {}
+    }
+  }
+  match encloser(name, zone, records) {
+    some(e) -> covering(closer(name, e), zone, records) != Unproven
+    none -> false
+  }
+}
+
+// The kinds that the records say a name has: none when they don't speak of it.
+fn kinds_at(name: String, zone: String, records: List[Record]) -> List[Int] {
+  for r in records {
+    match r.data {
+      NSEC(_, kinds) -> {
+        if domains.same(r.name, name) {
+          return kinds
+        }
+      }
+      _ -> {}
+    }
+  }
+  matching(name, zone, records) ?? []
+}
+
+// The kinds of a name say that it has none of `kind`: it isn't there, and neither is
+// a CNAME, and the word is of the right side of a cut.
+private fn lacks(kinds: List[Int], kind: Int, is_root: Bool) -> Bool {
+  if kinds.contains(kind) or kinds.contains(5) and kind != 46 and kind != 47 {
+    return false
+  }
+  if kind == 43 {
+    // The zone below can't speak about its DS.
+    return is_root or not kinds.contains(6)
+  }
+  // The zone above can't speak about anything else.
+  not kinds.contains(2) or kinds.contains(6)
+}
+
+// Whether `owner` is where another zone begins above `name`, or a DNAME: what it says
+// isn't about the names below it.
+private fn is_cut_above(owner: String, kinds: List[Int], name: String) -> Bool {
+  let cut = kinds.contains(2) and not kinds.contains(6) or kinds.contains(39)
+  cut and domains.is_under(name, owner) and not domains.same(name, owner)
+}
+
+// ================================================================ NSEC
+
+// Whether `name` comes after `owner` and before `next`; the last record leads back to
+// the zone's own name.
+private fn between(owner: String, next: String, name: String) -> Bool {
+  let o = names.sort_key(owner)
+  let n = names.sort_key(next)
+  let x = names.sort_key(name)
+  n > o ? x > o and x < n : x > o or x < n
+}
+
+private fn by_names(name: String, kind: Int, records: List[Record]) -> Denial {
+  let known = at_name(name, kind, records)
+  if known != Unproven {
+    return known
+  }
+  for r in records {
+    match r.data {
+      NSEC(next, kinds) -> {
+        if not between(r.name, next, name) or is_cut_above(r.name, kinds, name) {
+          continue
+        }
+        // Something is below the name: it exists, without records.
+        if domains.is_under(next, name) {
+          return NoKind
+        }
+        let a = domains.common(name, r.name)
+        let b = domains.common(name, next)
+        let labels = domains.labels(name)
+        let kept = labels.slice(labels.len() - (a > b ? a : b), labels.len())
+        let wild = kept.len() == 0 ? "*." : "*.{kept.join(".")}."
+        let star = at_name(wild, kind, records)
+        if star != Unproven {
+          return star
+        }
+        for other in records {
+          match other.data {
+            NSEC(after, _) -> {
+              if between(other.name, after, wild) {
+                return NoName
+              }
+            }
+            _ -> {}
+          }
+        }
+      }
+      _ -> {}
+    }
+  }
+  Unproven
+}
+
+// NoKind when the record of the name itself says so.
+private fn at_name(name: String, kind: Int, records: List[Record]) -> Denial {
+  for r in records {
+    match r.data {
+      NSEC(_, kinds) -> {
+        if domains.same(r.name, name) {
+          return lacks(kinds, kind, name == ".") ? NoKind : Unproven
+        }
+      }
+      _ -> {}
+    }
+  }
+  Unproven
+}
+
+// ================================================================ NSEC3
+
+private fn by_hashes(name: String, kind: Int, zone: String, records: List[Record]) -> Denial {
+  for r in records {
+    match r.data {
+      NSEC3(n) -> {
+        if n.iterations > MAX_ROUNDS {
+          return Unsigned
+        }
+      }
+      _ -> {}
+    }
+  }
+  match matching(name, zone, records) {
+    some(kinds) -> return lacks(kinds, kind, name == ".") ? NoKind : Unproven
+    none -> {}
+  }
+  let above = match encloser(name, zone, records) {
+    some(e) -> e
+    none -> return Unproven
+  }
+  let next = covering(closer(name, above), zone, records)
+  if next != NoName {
+    return next
+  }
+  let wild = "*.{above == "." ? "" : above}"
+  match matching(wild, zone, records) {
+    some(kinds) -> lacks(kinds, kind, false) ? NoKind : Unproven
+    none -> covering(wild, zone, records)
+  }
+}
+
+// The name right below `above` on the way to `name`.
+private fn closer(name: String, above: String) -> String {
+  let labels = domains.labels(name)
+  "{labels.slice(labels.len() - domains.count(above) - 1, labels.len()).join(".")}."
+}
+
+// The nearest name above `name` that the records show to exist.
+private fn encloser(name: String, zone: String, records: List[Record]) -> String? {
+  var at = name
+  while at != "." and not domains.same(at, zone) {
+    at = domains.parent(at)
+    match matching(at, zone, records) {
+      some(kinds) -> {
+        let is_cut = kinds.contains(2) and not kinds.contains(6) or kinds.contains(39)
+        return is_cut ? none : at
+      }
+      none -> {}
+    }
+  }
+  none
+}
+
+// The kinds of a name, when one of the records is its own.
+private fn matching(name: String, zone: String, records: List[Record]) -> List[Int]? {
+  for r in records {
+    match r.data {
+      NSEC3(n) -> {
+        let hash = hashing.hash(name, n.salt, n.iterations) catch _ {
+          continue
+        }
+        if n.hash == 1 and domains.same(r.name, "{spelling.base32(hash)}.{zone == "." ? "" : zone}") {
+          return n.kinds
+        }
+      }
+      _ -> {}
+    }
+  }
+  none
+}
+
+// NoName when a record says that there's nothing where the name's hash would be;
+// Unsigned when it adds "but there may be a part without a signature".
+private fn covering(name: String, zone: String, records: List[Record]) -> Denial {
+  for r in records {
+    match r.data {
+      NSEC3(n) -> {
+        let hash = hashing.hash(name, n.salt, n.iterations) catch _ {
+          continue
+        }
+        if n.hash != 1 or not domains.same(domains.parent(r.name), zone) {
+          continue
+        }
+        let owner = domains.labels(r.name)[0].lower()
+        let next = spelling.base32(n.next)
+        let x = spelling.base32(hash)
+        if next > owner ? x > owner and x < next : x > owner or x < next {
+          return n.is_opt_out() ? Unsigned : NoName
+        }
+      }
+      _ -> {}
+    }
+  }
+  Unproven
+}

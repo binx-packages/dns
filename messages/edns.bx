@@ -1,0 +1,248 @@
+/*
+  edns: what a client and a server say about themselves beside the question (RFC 6891):
+  how large an answer may be, whether signatures are wanted, and options.
+*/
+
+import ip
+
+// The options that have a name.
+enum OptionKind {
+  // long questions
+  LongLived = "llq"
+  // for how long an update holds
+  Lease = "ul"
+  // which of its servers answered
+  ServerId = "nsid"
+  // signatures, digests and hashes that the client knows
+  Algorithms = "dau"
+  Digests = "dhu"
+  Hashes = "n3u"
+  // the network of who asks
+  Subnet = "ecs"
+  // how long a copy of the zone is good
+  Expire = "expire"
+  Cookie = "cookie"
+  // how long the connection may stay open
+  KeepAlive = "keepalive"
+  Padding = "padding"
+  // the names of the keys that the client trusts
+  Chain = "chain"
+  KeyTags = "key-tag"
+  // why, in more words than a code
+  Why = "ede"
+  // where to report a problem
+  Report = "report-channel"
+  ZoneVersion = "zoneversion"
+  // one without a name here
+  OtherOption = "other"
+
+  fn number(self) -> Int {
+    match self {
+      LongLived -> 1
+      Lease -> 2
+      ServerId -> 3
+      Algorithms -> 5
+      Digests -> 6
+      Hashes -> 7
+      Subnet -> 8
+      Expire -> 9
+      Cookie -> 10
+      KeepAlive -> 11
+      Padding -> 12
+      Chain -> 13
+      KeyTags -> 14
+      Why -> 15
+      Report -> 18
+      ZoneVersion -> 19
+      OtherOption -> -1
+    }
+  }
+
+  fn of(number: Int) -> OptionKind {
+    for k in OptionKind.all() {
+      if k.number() == number {
+        return k
+      }
+    }
+    OtherOption
+  }
+}
+
+type Option {
+  number: Int
+  data: Bytes
+
+  fn kind(self) -> OptionKind {
+    OptionKind.of(self.number)
+  }
+}
+
+// The network of who asks (RFC 7871): `address` with only its first `bits`.
+type ClientNetwork {
+  address: String
+  bits: Int
+  // For how many bits the answer holds.
+  scope: Int = 0
+}
+
+// Why it went wrong (RFC 8914), in more words than a code.
+enum Trouble {
+  OtherReason = "Other"
+  UnsupportedDNSKEYAlgorithm = "Unsupported DNSKEY Algorithm"
+  UnsupportedDSDigestType = "Unsupported DS Digest Type"
+  StaleAnswer = "Stale Answer"
+  ForgedAnswer = "Forged Answer"
+  DNSSECIndeterminate = "DNSSEC Indeterminate"
+  DNSSECBogus = "DNSSEC Bogus"
+  SignatureExpired = "Signature Expired"
+  SignatureNotYetValid = "Signature Not Yet Valid"
+  DNSKEYMissing = "DNSKEY Missing"
+  RRSIGsMissing = "RRSIGs Missing"
+  NoZoneKeyBitSet = "No Zone Key Bit Set"
+  NSECMissing = "NSEC Missing"
+  CachedError = "Cached Error"
+  NotReady = "Not Ready"
+  Blocked = "Blocked"
+  Censored = "Censored"
+  Filtered = "Filtered"
+  Prohibited = "Prohibited"
+  StaleNXDOMAINAnswer = "Stale NXDOMAIN Answer"
+  NotAuthoritative = "Not Authoritative"
+  NotSupported = "Not Supported"
+  NoReachableAuthority = "No Reachable Authority"
+  NetworkError = "Network Error"
+  InvalidData = "Invalid Data"
+  SignatureExpiredBeforeValid = "Signature Expired before Valid"
+  TooEarly = "Too Early"
+  UnsupportedNSEC3IterationsValue = "Unsupported NSEC3 Iterations Value"
+  UnableToConformToPolicy = "Unable to conform to policy"
+  Synthesized = "Synthesized"
+  InvalidQueryType = "Invalid Query Type"
+  UnknownReason = "Unknown"
+
+  // 6 for "DNSSEC Bogus".
+  fn number(self) -> Int {
+    var i = 0
+    for t in Trouble.all() {
+      if t == self {
+        break
+      }
+      i += 1
+    }
+    i
+  }
+
+  fn of(number: Int) -> Trouble {
+    let all = Trouble.all()
+    number >= 0 and number < all.len() ? all[number] : UnknownReason
+  }
+}
+
+type Reason {
+  number: Int
+  text: String = ""
+
+  // "DNSSEC Bogus".
+  fn why(self) -> Trouble {
+    Trouble.of(self.number)
+  }
+}
+
+type Edns {
+  // The largest answer over UDP that the sender takes, in bytes.
+  size: Int = 1232
+  // "Send signatures too": the DO bit.
+  dnssec: Bool = false
+  version: Int = 0
+  // The other 15 bits beside DO, which must be 0 for now.
+  flags: Int = 0
+  options: List[Option] = []
+
+  // ================================================================ reading
+
+  fn option(self, kind: OptionKind) -> Bytes? {
+    for o in self.options {
+      if o.number == kind.number() {
+        return o.data
+      }
+    }
+    none
+  }
+
+  // The network of who asks. `none` when it isn't said, or said wrong.
+  fn subnet(self) -> ClientNetwork? {
+    match self.option(Subnet) {
+      some(b) -> read_subnet(b) catch none
+      none -> none
+    }
+  }
+
+  // The client's 8 bytes, then the server's.
+  fn cookie(self) -> Bytes? {
+    self.option(Cookie)
+  }
+
+  // Every reason that the server gives.
+  fn reasons(self) -> List[Reason] {
+    var out: List[Reason] = []
+    for o in self.options {
+      if o.number == 15 and o.data.len() >= 2 {
+        out.push(Reason(o.data.uint16_be(0), o.data.slice(2, o.data.len()).to_string_lossy()))
+      }
+    }
+    out
+  }
+
+  // ================================================================ making
+
+  fn with(self, kind: OptionKind, data: Bytes) -> Edns {
+    self.with_number(kind.number(), data)
+  }
+
+  // An option without a name here. One that was there stays: there may be several.
+  fn with_number(self, number: Int, data: Bytes) -> Edns {
+    var e = self
+    e.options.push(Option(number, data))
+    e
+  }
+
+  // "192.0.2.0/24", the network of who asks; "0.0.0.0/0": tell nobody.
+  fn with_subnet(self, network: String) -> Edns! {
+    let n = ip.network_around(network)
+    let bytes = n.first().bytes()
+    var out: List[Byte] = [0, n.is_v4() ? 1 : 2, n.bits(), 0]
+    out.append(bytes.slice(0, (n.bits() + 7) / 8))
+    self.with(Subnet, out.to_bytes())
+  }
+
+  // edns.with_reason("Blocked", "on this office's list")
+  fn with_reason(self, why: Trouble, text: String) -> Edns {
+    var out: List[Byte] = [0, why.number()]
+    out.append(text.to_bytes())
+    self.with(Why, out.to_bytes())
+  }
+
+  // `size` zeros, so that who listens to an encrypted connection learns less from an
+  // answer's length.
+  fn with_padding(self, size: Int) -> Edns {
+    let zeros: List[Byte] = List.filled(size, 0)
+    self.with(Padding, zeros.to_bytes())
+  }
+}
+
+private fn read_subnet(b: Bytes) -> ClientNetwork?! {
+  if b.len() < 4 {
+    return none
+  }
+  let family = b.uint16_be(0)
+  let bits = b.byte(2)
+  let whole = family == 1 ? 4 : 16
+  if family < 1 or family > 2 or bits > whole * 8 or b.len() - 4 != (bits + 7) / 8 {
+    return none
+  }
+  var bytes: List[Byte] = b.slice(4, b.len()).to_list()
+  while bytes.len() < whole {
+    bytes.push(0)
+  }
+  ClientNetwork(ip.from_bytes(bytes.to_bytes())?.text(), bits, b.byte(3))
+}

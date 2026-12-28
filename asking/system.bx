@@ -1,0 +1,114 @@
+/*
+  system: the files in which Linux, macOS and the BSDs keep their DNS servers and the
+  names of their own: /etc/resolv.conf and /etc/hosts.
+*/
+
+import ip
+import messages.domains
+
+// What /etc/resolv.conf says.
+type Settings {
+  servers: List[String] = []
+  // What short names are tried with: "office.example.com.".
+  search: List[String] = []
+  // A name with fewer dots is tried with `search` first.
+  dots: Int = 1
+  // For one try, in milliseconds.
+  timeout: Int = 5000
+  tries: Int = 2
+  // Whether questions go to the servers in turn.
+  rotate: Bool = false
+}
+
+// From the text of a resolv.conf. Lines that say nothing known are passed over, as
+// every system does.
+fn read_settings(text: String) -> Settings {
+  var s = Settings()
+  for line in text.split("\n") {
+    let words = words_of(line)
+    if words.len() < 2 {
+      continue
+    }
+    match words[0] {
+      "nameserver" -> match ip.address(words[1]) {
+        // The system's own resolver takes three.
+        ok(a) -> {
+          if s.servers.len() < 3 {
+            s.servers.push(a.text())
+          }
+        }
+        err(_) -> {}
+      }
+      "domain", "search" -> {
+        s.search = []
+        for w in words.slice(1, words.len()) {
+          match domains.full(w) {
+            ok(name) -> s.search.push(name)
+            err(_) -> {}
+          }
+        }
+      }
+      "options" -> {
+        for w in words.slice(1, words.len()) {
+          s = option(s, w)
+        }
+      }
+      _ -> {}
+    }
+  }
+  if s.servers.len() == 0 {
+    s.servers.push("127.0.0.1")
+  }
+  s
+}
+
+private fn option(s: Settings, word: String) -> Settings {
+  var out = s
+  let parts = word.split(":")
+  let n = parts.len() == 2 ? parts[1].to_int() ?? -1 : -1
+  match parts[0] {
+    "ndots" -> out.dots = n >= 0 and n <= 15 ? n : s.dots
+    "timeout" -> out.timeout = n >= 1 and n <= 30 ? n * 1000 : s.timeout
+    "attempts" -> out.tries = n >= 1 and n <= 5 ? n : s.tries
+    "rotate" -> out.rotate = true
+    _ -> {}
+  }
+  out
+}
+
+// The addresses of each name in the text of a hosts file, by name in small letters.
+fn read_hosts(text: String) -> Map[String, List[String]] {
+  var out: Map[String, List[String]] = {}
+  for line in text.split("\n") {
+    let words = words_of(line)
+    if words.len() < 2 {
+      continue
+    }
+    let address = ip.address(words[0]) catch _ {
+      continue
+    }
+    for w in words.slice(1, words.len()) {
+      let name = domains.full(w) catch _ {
+        continue
+      }
+      var all = out[name.lower()] ?? []
+      if not all.contains(address.text()) {
+        all.push(address.text())
+      }
+      out[name.lower()] = all
+    }
+  }
+  out
+}
+
+// The words of a line, before what `#` or `;` says about it.
+private fn words_of(line: String) -> List[String] {
+  let plain = line.split("#")[0].split(";")[0].replace("\t", " ").replace("\r", " ")
+  var out: List[String] = []
+  for w in plain.split(" ") {
+    if w != "" {
+      out.push(w)
+    }
+  }
+  out
+}

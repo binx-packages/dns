@@ -1,0 +1,362 @@
+/*
+  algorithms: the ways to sign that DNSSEC knows, over BinX's `crypto`, and the keys as
+  a DNSKEY record writes them.
+*/
+
+import base64
+import crypto
+import json
+
+// By the numbers of the internet's registry, with the texts that BIND uses.
+enum Algorithm {
+  RsaSha1 = "RSASHA1"
+  RsaSha1Nsec3 = "RSASHA1-NSEC3-SHA1"
+  RsaSha256 = "RSASHA256"
+  RsaSha512 = "RSASHA512"
+  EcdsaP256 = "ECDSAP256SHA256"
+  EcdsaP384 = "ECDSAP384SHA384"
+  Ed25519 = "ED25519"
+  Ed448 = "ED448"
+
+  fn number(self) -> Int {
+    match self {
+      RsaSha1 -> 5
+      RsaSha1Nsec3 -> 7
+      RsaSha256 -> 8
+      RsaSha512 -> 10
+      EcdsaP256 -> 13
+      EcdsaP384 -> 14
+      Ed25519 -> 15
+      Ed448 -> 16
+    }
+  }
+
+  // Whether this package can sign and check with it. RSASHA1 is refused by resolvers
+  // since RFC 9905, and Ed448 isn't in BinX.
+  fn works(self) -> Bool {
+    let n = self.number()
+    n == 8 or n == 10 or n == 13 or n == 14 or n == 15
+  }
+
+  // `none` for a number without a name here.
+  fn of(number: Int) -> Algorithm? {
+    for a in Algorithm.all() {
+      if a.number() == number {
+        return a
+      }
+    }
+    none
+  }
+}
+
+// How a DS record says which key it means.
+enum Digest {
+  Sha1 = "SHA-1"
+  Sha256 = "SHA-256"
+  Sha384 = "SHA-384"
+
+  fn number(self) -> Int {
+    match self {
+      Sha1 -> 1
+      Sha256 -> 2
+      Sha384 -> 4
+    }
+  }
+
+  fn of(number: Int) -> Digest? {
+    for d in Digest.all() {
+      if d.number() == number {
+        return d
+      }
+    }
+    none
+  }
+
+  fn hash(self, data: Bytes) -> Bytes {
+    match self {
+      Sha1 -> crypto.sha1(data)
+      Sha256 -> crypto.sha256(data)
+      Sha384 -> crypto.sha384(data)
+    }
+  }
+}
+
+// Whether `algorithm` works here, by its number.
+fn works(algorithm: Int) -> Bool {
+  match Algorithm.of(algorithm) {
+    some(a) -> a.works()
+    none -> false
+  }
+}
+
+// ================================================================ checking
+
+/*
+  Whether `signature` is one of `data` by the key, as it stands in a DNSKEY record.
+  false for an algorithm that doesn't work here, and for anything malformed.
+*/
+fn verify(algorithm: Int, key: Bytes, data: Bytes, signature: Bytes) -> Bool {
+  match algorithm {
+    8 -> rsa_verify(key, data, signature, crypto.Sha256)
+    10 -> rsa_verify(key, data, signature, crypto.Sha512)
+    13 -> {
+      let pem = crypto.p256_from_point(point(key, 64)) catch _ {
+        return false
+      }
+      crypto.p256_verify(pem, data, signature)
+    }
+    14 -> {
+      let pem = crypto.p384_from_point(point(key, 96)) catch _ {
+        return false
+      }
+      crypto.p384_verify(pem, data, signature)
+    }
+    15 -> crypto.ed25519_verify(key, data, signature)
+    _ -> false
+  }
+}
+
+private fn rsa_verify(key: Bytes, data: Bytes, signature: Bytes, hash: crypto.Hash) -> Bool {
+  let pem = rsa_pem(key) catch _ {
+    return false
+  }
+  crypto.rsa_verify_with(pem, data, signature, hash)
+}
+
+// The point as `crypto` takes it. A key of a wrong size stays wrong.
+private fn point(key: Bytes, size: Int) -> Bytes {
+  if key.len() != size {
+    return key
+  }
+  var out: List[Byte] = [4]
+  out.append(key)
+  out.to_bytes()
+}
+
+// ================================================================ private keys
+
+// A new private key: PEM, or for Ed25519 its 32 bytes in base64.
+fn generate(algorithm: Algorithm, bits: Int) -> String! {
+  match algorithm {
+    RsaSha256, RsaSha512 -> {
+      if bits < 2048 or bits > 4096 or bits % 8 != 0 {
+        return Invalid("an RSA key has 2048 to 4096 bits here, not {bits}")
+      }
+      crypto.rsa_generate(bits)
+    }
+    EcdsaP256 -> crypto.p256_generate()
+    EcdsaP384 -> crypto.p384_generate()
+    Ed25519 -> base64.encode(crypto.random_bytes(32))
+    _ -> Invalid("{algorithm} can't sign here")
+  }
+}
+
+// The public half, as a DNSKEY record has it.
+fn public_of(algorithm: Algorithm, secret: String) -> Bytes! {
+  match algorithm {
+    RsaSha256, RsaSha512 -> {
+      let numbers = rsa_numbers(crypto.rsa_public_key(secret))
+      rsa_key(numbers[0], numbers[1])
+    }
+    EcdsaP256 -> crypto.p256_point(crypto.p256_public_key(secret)).slice(1, 65)
+    EcdsaP384 -> crypto.p384_point(crypto.p384_public_key(secret)).slice(1, 97)
+    Ed25519 -> crypto.ed25519_public_key(seed(secret))
+    _ -> Invalid("{algorithm} can't sign here")
+  }
+}
+
+fn sign(algorithm: Algorithm, secret: String, data: Bytes) -> Bytes! {
+  match algorithm {
+    RsaSha256 -> crypto.rsa_sign_with(secret, data, crypto.Sha256)
+    RsaSha512 -> crypto.rsa_sign_with(secret, data, crypto.Sha512)
+    EcdsaP256 -> crypto.p256_sign(secret, data)
+    EcdsaP384 -> crypto.p384_sign(secret, data)
+    Ed25519 -> crypto.ed25519_sign(seed(secret), data)
+    _ -> Invalid("{algorithm} can't sign here")
+  }
+}
+
+fn seed(secret: String) -> Bytes! {
+  match base64.decode(secret) {
+    some(b) -> b.len() == 32 ? b : Invalid("an Ed25519 key has 32 bytes, and this one {b.len()}")
+    none -> Invalid("an Ed25519 key is 32 bytes in base64")
+  }
+}
+
+private type Jwk {
+  kty: String = "EC"
+  crv: String
+  x: String
+  y: String
+  d: String
+}
+
+// The PEM of an ECDSA key from its secret number and its public half.
+fn curve_pem(algorithm: Algorithm, secret: Bytes, key: Bytes) -> String! {
+  let half = algorithm == EcdsaP256 ? 32 : 48
+  if secret.len() != half or key.len() != half * 2 {
+    return Invalid("the private key and the DNSKEY record don't have the size of {algorithm}")
+  }
+  let x = base64.url_encode(key.slice(0, half))
+  let y = base64.url_encode(key.slice(half, half * 2))
+  if algorithm == EcdsaP256 {
+    return crypto.p256_from_jwk(json.encode(Jwk(crv: "P-256", x: x, y: y, d: base64.url_encode(secret))))
+  }
+  crypto.p384_from_jwk(json.encode(Jwk(crv: "P-384", x: x, y: y, d: base64.url_encode(secret))))
+}
+
+// ================================================================ RSA, as DER writes it
+
+// A DNSKEY's RSA key (RFC 3110): how long the exponent is, the exponent, the modulus.
+fn rsa_key(modulus: Bytes, exponent: Bytes) -> Bytes {
+  let size = exponent.len()
+  var out: List[Byte] = size > 255 ? [0, size >> 8 & 255, size & 255] : [size]
+  out.append(exponent)
+  out.append(modulus)
+  out.to_bytes()
+}
+
+// The PEM of such a key.
+fn rsa_pem(key: Bytes) -> String! {
+  if key.len() < 3 {
+    return Invalid("the RSA key is cut short")
+  }
+  let long = key.byte(0) == 0
+  let size = long ? key.uint16_be(1) : key.byte(0)
+  let from = long ? 3 : 1
+  // Longer ones cost whoever checks them a lot of time.
+  if size == 0 or size > 8 or key.len() - from - size < 128 or key.len() - from - size > 512 {
+    return Invalid("the RSA key has a size that isn't used")
+  }
+  let numbers = [integer(key.slice(from + size, key.len())), integer(key.slice(from, from + size))]
+  pem("RSA PUBLIC KEY", der(0x30, joined(numbers)))
+}
+
+// The private key of RSA from its eight numbers: modulus, public exponent, private
+// exponent, two primes, two exponents and the coefficient.
+fn rsa_private_pem(numbers: List[Bytes]) -> String {
+  var parts = [integer(joined([]))]
+  for n in numbers {
+    parts.push(integer(n))
+  }
+  pem("RSA PRIVATE KEY", der(0x30, joined(parts)))
+}
+
+// The modulus and the exponent of a public key, as DER with its algorithm before it.
+private fn rsa_numbers(spki: Bytes) -> List[Bytes]! {
+  let outer = inside(spki, 0)
+  let bits = inside(outer, after(outer, 0))
+  // The first byte says how many bits at the end don't count: none.
+  let numbers = inside(bits, 1)
+  [without_zeros(inside(numbers, 0)), without_zeros(inside(numbers, after(numbers, 0)))]
+}
+
+private fn without_zeros(bytes: Bytes) -> Bytes {
+  var from = 0
+  while from < bytes.len() - 1 and bytes.byte(from) == 0 {
+    from += 1
+  }
+  bytes.slice(from, bytes.len())
+}
+
+private fn joined(parts: List[Bytes]) -> Bytes {
+  var out: List[Byte] = []
+  for p in parts {
+    out.append(p)
+  }
+  out.to_bytes()
+}
+
+private fn der(tag: Int, content: Bytes) -> Bytes {
+  let n = content.len()
+  var out: List[Byte] = [tag]
+  if n < 128 {
+    out.push(n)
+  } else if n < 256 {
+    for b in [129, n] {
+      out.push(b)
+    }
+  } else {
+    for b in [130, n >> 8, n & 255] {
+      out.push(b)
+    }
+  }
+  out.append(content)
+  out.to_bytes()
+}
+
+private fn integer(bytes: Bytes) -> Bytes {
+  var out: List[Byte] = []
+  let n = without_zeros(bytes)
+  if n.len() == 0 or n.byte(0) > 127 {
+    out.push(0)
+  }
+  out.append(n)
+  der(2, out.to_bytes())
+}
+
+// The eight numbers of a private key in PEM, in the order of `rsa_private_pem`.
+fn rsa_private_numbers(pem: String) -> List[Bytes]! {
+  let lines = pem.trim().split("\n")
+  if lines.len() < 3 {
+    return Invalid("the private key isn't PEM")
+  }
+  let whole = match base64.decode(lines.slice(1, lines.len() - 1).join("")) {
+    some(b) -> inside(b, 0)
+    none -> return Invalid("the private key isn't PEM")
+  }
+  // After the version comes the modulus, or, in PKCS#8, the algorithm and then the
+  // same thing in a wrapping.
+  let second = after(whole, 0)
+  let is_plain = second < whole.len() and whole.byte(second) == 2
+  let numbers = is_plain ? whole : inside(inside(whole, after(whole, second)), 0)
+  var out: List[Bytes] = []
+  var at = after(numbers, 0)
+  for _ in 0..8 {
+    out.push(without_zeros(inside(numbers, at)))
+    at = after(numbers, at)
+  }
+  out
+}
+
+// Where a DER value at `at` has its content and its end. What isn't one has none.
+private fn content(d: Bytes, at: Int) -> List[Int] {
+  if at + 2 > d.len() {
+    return [d.len(), d.len()]
+  }
+  var size = d.byte(at + 1)
+  var from = at + 2
+  if size > 127 {
+    let count = size & 127
+    size = 0
+    for i in 0..count {
+      size = from + i < d.len() and i < 4 ? size << 8 | d.byte(from + i) : d.len()
+    }
+    from += count
+  }
+  from + size > d.len() ? [d.len(), d.len()] : [from, from + size]
+}
+
+// What a DER value at `at` has inside, and nothing when it isn't one.
+fn inside(d: Bytes, at: Int) -> Bytes {
+  let ends = content(d, at)
+  d.slice(ends[0], ends[1])
+}
+
+// Where the value after the one at `at` starts.
+fn after(d: Bytes, at: Int) -> Int {
+  content(d, at)[1]
+}
+
+private fn pem(title: String, bytes: Bytes) -> String {
+  let text = base64.encode(bytes)
+  var out = ["-----BEGIN {title}-----"]
+  var at = 0
+  while at < text.len() {
+    let end = at + 64 < text.len() ? at + 64 : text.len()
+    out.push(text.slice(at, end))
+    at = end
+  }
+  out.push("-----END {title}-----\n")
+  out.join("\n")
+}

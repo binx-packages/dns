@@ -1,0 +1,134 @@
+/*
+  pointing: where the names of a message stand, so that the next one that ends in the
+  same way only points there (RFC 1035, 4.1.4).
+
+  The table is a list: slots, each with a hash and a place, and after them how many are
+  taken and what `point` found. A name is in the slot that its hash says, or in one of
+  the next.
+*/
+
+// After the slots.
+let USED = 3
+let CUT = 2
+let TARGET = 1
+
+// How far a name is looked for from its slot. A stranger can choose names that want the
+// same one: then some are written whole.
+let MOST_STEPS = 32
+
+// Where the name of the last `point` can be cut: a place in the message.
+fn cut(table: List[Int]) -> Int {
+  table[table.len() - CUT]
+}
+
+// Where the rest of it stands already, or -1.
+fn target(table: List[Int]) -> Int {
+  table[table.len() - TARGET]
+}
+
+/*
+  Finds the longest end of the name at `at` that stands in the message already, and
+  remembers the ends before that one. Capitals count: a name keeps its own.
+*/
+fn point(before: List[Int], d: List[Byte], at: Int) -> List[Int] {
+  var table = before
+  if table.len() == 0 {
+    table = List.filled(64 + USED, 0)
+  }
+
+  // The hash of an end is the sum of its labels' hashes, so that one walk gives the hash
+  // of all.
+  var hash = 0
+  var labels = 0
+  var from = at
+  while d[from] != 0 {
+    hash = hash +% label_hash(d, from)
+    labels += 1
+    from += d[from] + 1
+  }
+  if (table[table.len() - USED] + labels) * 2 > table.len() - USED {
+    table = larger(table, labels)
+  }
+
+  let last = table.len() - USED - 1
+  from = at
+  while d[from] != 0 {
+    let h = hash >> 13 & 0xffffffff
+    var slot = h & last
+    var steps = 0
+    while table[slot] != 0 and steps < MOST_STEPS {
+      if table[slot] >> 16 == h and same(d, from, table[slot] & 0xffff) {
+        table[last + 1 + USED - CUT] = from
+        table[last + 1 + USED - TARGET] = table[slot] & 0xffff
+        return table
+      }
+      slot = slot + 1 & last
+      steps += 1
+    }
+    // A pointer has 14 bits.
+    if table[slot] == 0 and from < 0x4000 {
+      table[slot] = h << 16 | from
+      table[last + 1] += 1
+    }
+    hash = hash -% label_hash(d, from)
+    from += d[from] + 1
+  }
+  table[last + 1 + USED - CUT] = from
+  table[last + 1 + USED - TARGET] = -1
+  table
+}
+
+private fn label_hash(d: List[Byte], at: Int) -> Int {
+  var h = 0x9e3779b9
+  for i in at..at + d[at] + 1 {
+    h = (h ^ d[i]) *% 0x100000001b3
+  }
+  (h ^ h >> 32) *% 0x2545f4914f6cdd1d
+}
+
+// The table with twice the slots, or more.
+private fn larger(table: List[Int], more: Int) -> List[Int] {
+  let size = table.len() - USED
+  let used = table[size]
+  var wanted = size * 2
+  while (used + more) * 2 > wanted {
+    wanted *= 2
+  }
+  var out: List[Int] = List.filled(wanted + USED, 0)
+  for i in 0..size {
+    if table[i] != 0 {
+      var slot = table[i] >> 16 & wanted - 1
+      while out[slot] != 0 {
+        slot = slot + 1 & wanted - 1
+      }
+      out[slot] = table[i]
+    }
+  }
+  out[wanted] = used
+  out
+}
+
+// Whether the name at `a`, without pointers, is the one at `b`.
+private fn same(d: List[Byte], a: Int, b: Int) -> Bool {
+  var x = a
+  var y = b
+  while true {
+    while d[y] >= 192 {
+      y = (d[y] & 63) << 8 | d[y + 1]
+    }
+    if d[x] != d[y] {
+      return false
+    }
+    if d[x] == 0 {
+      return true
+    }
+    for i in 1..d[x] + 1 {
+      if d[x + i] != d[y + i] {
+        return false
+      }
+    }
+    let n = d[x] + 1
+    x += n
+    y += n
+  }
+}

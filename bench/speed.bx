@@ -1,0 +1,67 @@
+/*
+  speed: messages and zones read and written, beside the same in Go (bench/go) and Rust
+  (bench/rust), on the same input: bench/data, which bench/make_input.py writes.
+
+    binx run bench/speed.bx                 as a program is built by default
+    binx run --unchecked bench/speed.bx     tuned
+
+  Each number is the best of several short turns, for one message or one record.
+*/
+
+import dns
+import fs
+import time
+import wire.spelling
+
+fn wires(name: String) -> List[Bytes]! {
+  var out: List[Bytes] = []
+  for line in fs.read("bench/data/{name}.hex")?.trim().split("\n") {
+    out.push(spelling.hex(line)?)
+  }
+  out
+}
+
+fn reading(all: List[Bytes]) -> Int! {
+  var n = 0
+  for b in all {
+    n += dns.read(b)?.answers.len()
+  }
+  n
+}
+
+fn writing(all: List[dns.Message]) -> Int! {
+  var n = 0
+  for m in all {
+    n += m.write()?.len()
+  }
+  n
+}
+
+// Prints the best time of one of the `each` pieces that `work` does.
+fn show(name: String, times: Int, each: Int, work: fn() -> Int!) -> ! {
+  var least = 1 << 60
+  for _ in 0..12 {
+    let start = time.now_ns()
+    for _ in 0..times {
+      let _ = work()?
+    }
+    let took = time.now_ns() - start
+    least = took < least ? took : least
+  }
+  print("{name.pad_right(16, " ")} {least / (times * each)} ns")
+}
+
+fn main() -> ! {
+  for name in ["query", "four", "answers"] {
+    let all = wires(name)
+    var messages: List[dns.Message] = []
+    for b in all {
+      messages.push(dns.read(b)?)
+    }
+    let times = 100_000 / all.len()
+    show("read {name}", times, all.len(), fn() => reading(all))?
+    show("write {name}", times, all.len(), fn() => writing(messages))?
+  }
+  let text = fs.read("bench/data/zone.txt")
+  show("read zone", 3, 20_000, fn() -> Int! => dns.read_records(text, dns.ZoneOptions())?.len())?
+}

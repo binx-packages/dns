@@ -1,0 +1,212 @@
+/*
+  zones: signs a whole zone (RFC 4035 and 5155): the keys, a signature for each name and
+  kind, and the chain of NSEC or NSEC3 records that proves what isn't there. A part of
+  `Zone`.
+*/
+
+import messages.data.{Nsec3, Nsec3Param}
+import messages.domains
+import messages.kinds
+import messages.message.{Record}
+import signing.hashing
+import signing.keys.{ZoneKey}
+import time
+import wire.spelling
+import zones.answering
+import zones.zone.{Zone, of_kind}
+
+type SignOptions {
+  // How many days the signatures count. Sign again well before they end.
+  days: Int = 30
+  // From when, in seconds since 1970. 0: an hour ago, for clocks that are late.
+  starts: Int = 0
+  // NSEC3 instead of NSEC: nobody can list the names of the zone by asking.
+  nsec3: Bool = false
+  // The advice today is no salt and no more rounds (RFC 9276).
+  salt: Bytes = "".to_bytes()
+  iterations: Int = 0
+  // With `nsec3`: leaves out the parts that others look after without a signature.
+  opt_out: Bool = false
+  // The seconds of the DNSKEY records.
+  key_ttl: Int = 3600
+}
+
+extend Zone {
+  /*
+    Signs the zone, and raises its serial number. What was signed before is signed anew.
+    After each change of the zone, sign it again.
+
+    The keys are the ones for the records and the ones for the keys; when there is only
+    one sort, they do both.
+  */
+  fn sign(self, keys: List[ZoneKey], options: SignOptions) -> ! {
+    if keys.len() == 0 {
+      return Invalid("a zone is signed with at least one key")
+    }
+    for k in keys {
+      if not domains.same(k.zone, self.origin) {
+        return Invalid("the key {k.tag()} is of {k.zone}, and the zone is {self.origin}")
+      }
+    }
+    if options.days < 1 or options.days > 3650 {
+      return Invalid("signatures count 1 to 3650 days, not {options.days}")
+    }
+    hashing.hash(self.origin, options.salt, options.iterations)?
+    self.unsign()
+    var added: List[Record] = []
+    for k in keys {
+      added.push(k.record(options.key_ttl))
+    }
+    self.change([], added)
+
+    let soa = self.soa_record()
+    let ttl = answering.shorter(soa.ttl, self.soa())
+    let own = self.own_names()
+    if options.nsec3 {
+      let param = Nsec3Param(iterations: options.iterations, salt: options.salt)
+      self.add(Record(self.origin, data.NSEC3PARAM(param), 0))
+      self.chain_hashes(own, param, options.opt_out, ttl)?
+    } else {
+      for i in 0..own.len() {
+        var numbers = self.kinds_at(own[i])
+        for b in [46, 47] {
+          numbers.push(b)
+        }
+        numbers.sort()
+        self.add(Record(self.spelled(own[i]), data.NSEC(self.spelled(own[(i + 1) % own.len()]), numbers), ttl))
+      }
+    }
+    self.sign_all(keys, options)?
+    self.journal.clear()
+    self.index()
+  }
+
+  // Takes out the signatures, the keys and the chain. Copies elsewhere get the whole zone
+  // after its next change.
+  fn unsign(self) {
+    for name in self.names() {
+      for kind in [
+        kinds.TypeRRSIG,
+        kinds.TypeNSEC,
+        kinds.TypeNSEC3,
+        kinds.TypeNSEC3PARAM,
+        kinds.TypeDNSKEY,
+      ] {
+        self.remove_kind(name, kind)
+      }
+    }
+    self.journal.clear()
+    self.index()
+  }
+
+  // The names that are this zone's word, in order: not the ones below a part that
+  // others look after, nor below a DNAME.
+  private fn own_names(self) -> List[String] {
+    var out: List[String] = []
+    var above = ""
+    for name in self.names() {
+      if above != "" and domains.is_under(name, above) {
+        continue
+      }
+      above = ""
+      out.push(name)
+      let records = self.at(name)
+      if of_kind(records, 39).len() > 0 or name != self.origin.lower() and of_kind(records, 2).len() > 0 {
+        above = name
+      }
+    }
+    out
+  }
+
+  // The name with the capitals that the zone file has.
+  private fn spelled(self, name: String) -> String {
+    self.at(name)[0].name
+  }
+
+  // The kinds of records of a name that the zone speaks for.
+  private fn kinds_at(self, name: String) -> List[Int] {
+    let records = self.at(name)
+    let is_cut = name != self.origin.lower() and of_kind(records, 2).len() > 0
+    var out: List[Int] = []
+    for r in records {
+      let n = r.data.number()
+      if not out.contains(n) and (not is_cut or n == 2 or n == 43 or n == 47) {
+        out.push(n)
+      }
+    }
+    out
+  }
+
+  private fn chain_hashes(self, own: List[String], param: Nsec3Param, opt_out: Bool, ttl: Int) -> ! {
+    // Every name, and those without records between them and the zone.
+    var hashed: Map[String, List[Int]] = {}
+    for name in own {
+      var numbers = self.kinds_at(name)
+      if opt_out and numbers == [2] {
+        continue
+      }
+      // An unsigned part has nothing to sign.
+      if numbers != [2] {
+        numbers.push(46)
+      }
+      numbers.sort()
+      hashed[hashing.hash(name, param.salt, param.iterations)?.hex()] = numbers
+      var above = domains.parent(name)
+      while domains.is_under(above, self.origin) and not domains.same(above, self.origin) and self.at(above).len() == 0 {
+        let hash = hashing.hash(above, param.salt, param.iterations)?.hex()
+        if not hashed.has(hash) {
+          hashed[hash] = []
+        }
+        above = domains.parent(above)
+      }
+    }
+    var hashes = hashed.keys()
+    hashes.sort()
+    for i in 0..hashes.len() {
+      let next = hashes[(i + 1) % hashes.len()]
+      let range = Nsec3(
+        flags: opt_out ? 1 : 0,
+        iterations: param.iterations,
+        salt: param.salt,
+        next: spelling.hex(next)?,
+        kinds: hashed[hashes[i]] ?? [],
+      )
+      let label = spelling.base32(spelling.hex(hashes[i])?).lower()
+      self.add(Record("{label}.{self.origin == "." ? "" : self.origin}", data.NSEC3(range), ttl))
+    }
+  }
+
+  private fn sign_all(self, keys: List[ZoneKey], options: SignOptions) -> ! {
+    var for_records: List[ZoneKey] = []
+    var for_keys: List[ZoneKey] = []
+    for k in keys {
+      if k.signs_keys() {
+        for_keys.push(k)
+      } else {
+        for_records.push(k)
+      }
+    }
+    if for_records.len() == 0 {
+      for_records = for_keys
+    }
+    if for_keys.len() == 0 {
+      for_keys = for_records
+    }
+    let starts = options.starts == 0 ? time.now().unix() - 3600 : options.starts
+    let expires = starts + options.days * 86_400
+    let own = self.own_names()
+    for name in own {
+      let records = self.at(name)
+      let is_cut = name != self.origin.lower() and of_kind(records, 2).len() > 0
+      for number in self.kinds_at(name) {
+        if is_cut and number == 2 {
+          continue
+        }
+        let of_keys = number == 48 or number == 59 or number == 60
+        for k in of_keys ? for_keys : for_records {
+          self.add(k.sign(of_kind(records, number), starts, expires)?)
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,406 @@
+/*
+  names: the names of a message, as they travel: "\x07example\x03com\x00", with
+  pointers to a name that came before.
+
+  As text a name ends with a dot, "example.com.", and the root is ".". A byte that
+  isn't plain text is written \DDD, and a dot inside a label `\.`, as in zone files.
+*/
+
+// The longest name, in bytes as it travels.
+let LONGEST = 255
+
+// What `end_of` gives for a name that is wrong.
+let CUT = -1
+let TOO_LONG = -2
+let BAD_LABEL = -3
+let BAD_POINTER = -4
+
+/*
+  The place after the name that starts at `start`, or one of the numbers above.
+
+  A pointer must lead back, before everything that was read so far: so no name goes
+  round in circles, and a hostile one costs no more than its 255 bytes and 127
+  pointers.
+*/
+fn end_of(data: Bytes, start: Int) -> Int {
+  var at = start
+  var lowest = start
+  var length = 1
+  var jumps = 0
+  var after = -1
+  let size = data.len()
+  while true {
+    if at < 0 or at >= size {
+      return CUT
+    }
+    let n = data.byte(at)
+    if n == 0 {
+      break
+    }
+    if n < 64 {
+      length += n + 1
+      if length > LONGEST {
+        return TOO_LONG
+      }
+      at += n + 1
+    } else {
+      if n < 192 {
+        return BAD_LABEL
+      }
+      if at + 1 >= size {
+        return CUT
+      }
+      let to = (n & 63) << 8 | data.byte(at + 1)
+      jumps += 1
+      if to >= lowest or jumps > 127 {
+        return BAD_POINTER
+      }
+      if after < 0 {
+        after = at + 2
+      }
+      lowest = to
+      at = to
+    }
+  }
+  after < 0 ? at + 1 : after
+}
+
+// Whether a byte stands for itself in a name's text: 0, 1 with a \ before it, 2 as
+// \DDD.
+@inline
+private fn weight(b: Int) -> Int {
+  if b >= 97 and b <= 122 or b >= 48 and b <= 57 or b == 45 or b == 95 {
+    return 0
+  }
+  if b <= 32 or b > 126 {
+    return b == 32 ? 1 : 2
+  }
+  // . ' @ ; ( ) " \
+  b == 46 or b == 39 or b == 64 or b == 59 or b == 40 or b == 41 or b == 34 or b == 92 ? 1 : 0
+}
+
+// How long the text of a name is that `end_of` found right.
+private fn text_size(data: Bytes, start: Int) -> Int {
+  var at = start
+  var size = 0
+  while true {
+    let n = data.byte(at)
+    if n == 0 {
+      break
+    }
+    if n >= 192 {
+      at = (n & 63) << 8 | data.byte(at + 1)
+      continue
+    }
+    for i in at + 1..at + 1 + n {
+      let w = weight(data.byte(i))
+      size += w == 2 ? 4 : w + 1
+    }
+    size += 1
+    at += n + 1
+  }
+  size
+}
+
+private fn letters(data: Bytes, start: Int, size: Int) -> List[Byte] {
+  var out: List[Byte] = List.filled(size, 46)
+  var at = start
+  var to = 0
+  while true {
+    let n = data.byte(at)
+    if n == 0 {
+      break
+    }
+    if n >= 192 {
+      at = (n & 63) << 8 | data.byte(at + 1)
+      continue
+    }
+    for i in at + 1..at + 1 + n {
+      let b = data.byte(i)
+      let w = weight(b)
+      if w > 0 {
+        out[to] = 92
+        to += 1
+      }
+      if w == 2 {
+        out[to] = 48 + b / 100
+        out[to + 1] = 48 + b / 10 % 10
+        out[to + 2] = 48 + b % 10
+        to += 3
+      } else {
+        out[to] = b
+        to += 1
+      }
+    }
+    to += 1
+    at += n + 1
+  }
+  out
+}
+
+// The text of a name that `end_of` found right.
+fn text_of(data: Bytes, start: Int) -> String {
+  let size = text_size(data, start)
+  size == 0 ? "." : letters(data, start, size).to_bytes().to_string() ?? "."
+}
+
+// ================================================================ from text
+
+// What a name's text is as it travels, without pointers. Invalid says what's wrong.
+fn wire_of(text: String) -> Bytes! {
+  let out = put([], text)
+  if out.len() > 0 and out[out.len() - 1] < 64 {
+    return out.to_bytes()
+  }
+  Invalid(why_not(text))
+}
+
+/*
+  `before`, where the text of a name stands from `at` + 1 on, with the lengths of the
+  labels in the places of the dots: the name as it travels. The last byte is 64 for a
+  text that has a \, or that isn't a name, or that is the root.
+*/
+fn shaped(before: List[Byte], at: Int) -> List[Byte] {
+  var out = before
+  let size = out.len()
+  var right = out[size - 1] == 46 and size - at <= LONGEST + 1
+  var label = at
+  for i in at + 1..size {
+    let b = out[i]
+    if b == 46 {
+      let n = i - label - 1
+      right = right and n > 0 and n < 64
+      out[label] = n & 255
+      label = i
+    }
+    right = right and b != 92
+  }
+  out[size - 1] = right ? 0 : 64
+  out
+}
+
+// `before`, and after it the name as it travels. The last byte is 64 when the text
+// isn't a name.
+fn put(before: List[Byte], text: String) -> List[Byte] {
+  var out = before
+  let start = out.len()
+  let size = text.len()
+  out.push(0)
+  if size == 1 and text.byte(0) == 46 {
+    return out
+  }
+  var label = start
+  var at = 0
+  var right = size > 0
+  while at < size and right {
+    var b = text.byte(at)
+    at += 1
+    if b == 46 {
+      let n = out.len() - label - 1
+      if n == 0 or n > 63 {
+        right = false
+      }
+      out[label] = n & 63
+      label = out.len()
+      out.push(0)
+      continue
+    }
+    if b == 92 {
+      b = escaped(text, at)
+      if b < 0 {
+        right = false
+        continue
+      }
+      at += b > 255 ? 3 : 1
+      b = b & 255
+    }
+    out.push(b)
+  }
+  // A last dot closed the last label. Without one it closes here.
+  let left = out.len() - label - 1
+  if left > 0 {
+    out[label] = left & 63
+    out.push(0)
+  }
+  if not right or left > 63 or out.len() - start > LONGEST {
+    out.push(64)
+  }
+  out
+}
+
+// The byte after a \ at `at`: with 256 more when it took three digits, -1 when it's
+// none.
+fn escaped(text: String, at: Int) -> Int {
+  if at >= text.len() {
+    return -1
+  }
+  let first = text.byte(at)
+  if first < 48 or first > 57 {
+    return first
+  }
+  if at + 2 >= text.len() {
+    return -1
+  }
+  let second = text.byte(at + 1)
+  let third = text.byte(at + 2)
+  if second < 48 or second > 57 or third < 48 or third > 57 {
+    return -1
+  }
+  let n = (first - 48) * 100 + (second - 48) * 10 + third - 48
+  n > 255 ? -1 : n + 256
+}
+
+@noinline
+private fn why_not(text: String) -> String {
+  let shown = text.len() > 80 ? "a text of {text.len()} bytes" : "\"{text}\""
+  if text == "" {
+    return "a name can't be empty: the root is \".\""
+  }
+  if text.starts_with(".") or text.contains("..") {
+    return "{shown} isn't a name: there's nothing between two dots"
+  }
+  if text.len() > 254 {
+    return "{shown} isn't a name: the longest has {LONGEST} bytes"
+  }
+  "{shown} isn't a name: a part has more than 63 bytes, or a \\ isn't followed by a character or three digits"
+}
+
+/*
+  Whether a text is a whole name that needs no change: letters, digits, `-`, `_` and
+  `*` in labels of up to 63, with a dot after each.
+*/
+private fn is_plain(text: String) -> Bool {
+  let size = text.len()
+  if size == 0 or size > 254 {
+    return false
+  }
+  var label = 0
+  for i in 0..size {
+    let b = text.byte(i)
+    if b == 46 {
+      if label == 0 or label > 63 {
+        return size == 1
+      }
+      label = 0
+    } else {
+      if weight(b) != 0 {
+        return false
+      }
+      label += 1
+    }
+  }
+  label == 0
+}
+
+// The name as this package writes it, always the same text for the same bytes.
+fn tidy(text: String) -> String! {
+  if is_plain(text) {
+    return text
+  }
+  text_of(wire_of(text), 0)
+}
+
+// Whether the text ends with a dot that isn't written `\.`.
+fn is_absolute(text: String) -> Bool {
+  text.ends_with(".") and not is_escaped(text, text.len() - 1)
+}
+
+// Whether what stands at `end` has a `\` before it that isn't written `\\` itself.
+private fn is_escaped(text: String, end: Int) -> Bool {
+  var slashes = 0
+  var at = end - 1
+  while at >= 0 and text.byte(at) == 92 {
+    slashes += 1
+    at -= 1
+  }
+  slashes % 2 == 1
+}
+
+// The whole name of one written in a zone: "www" in "example.com." is
+// "www.example.com.", and "@" is the zone itself.
+fn absolute(text: String, origin: String) -> String {
+  if text == "@" {
+    return origin
+  }
+  // After a last `\` a dot would be a part of the name: it stays, and is no name.
+  if text == "" or is_absolute(text) or is_escaped(text, text.len()) {
+    return text
+  }
+  origin == "." ? "{text}." : "{text}.{origin}"
+}
+
+// ================================================================ comparing
+
+/*
+  Which of two names comes first in a zone (RFC 4034, 6.1), of names as they travel
+  without pointers: -1, 0 or 1. The last labels count first, and capitals don't count.
+*/
+fn order(a: Bytes, b: Bytes) -> Int {
+  var a_ends: List[Int] = List.filled(128, 0)
+  var b_ends: List[Int] = List.filled(128, 0)
+  var na = 0
+  var at = 0
+  while a.byte(at) != 0 {
+    a_ends[na] = at
+    na += 1
+    at += a.byte(at) + 1
+  }
+  var nb = 0
+  at = 0
+  while b.byte(at) != 0 {
+    b_ends[nb] = at
+    nb += 1
+    at += b.byte(at) + 1
+  }
+  while na > 0 and nb > 0 {
+    na -= 1
+    nb -= 1
+    let from_a = a_ends[na]
+    let from_b = b_ends[nb]
+    let size_a = a.byte(from_a)
+    let size_b = b.byte(from_b)
+    let both = size_a < size_b ? size_a : size_b
+    for i in 1..both + 1 {
+      let x = small(a.byte(from_a + i))
+      let y = small(b.byte(from_b + i))
+      if x != y {
+        return x < y ? -1 : 1
+      }
+    }
+    if size_a != size_b {
+      return size_a < size_b ? -1 : 1
+    }
+  }
+  na == nb ? 0 : (na < nb ? -1 : 1)
+}
+
+// A text that puts names in that same order when it is sorted.
+fn sort_key(name: String) -> String {
+  let wire = wire_of(name.lower()) catch _ {
+    return name
+  }
+  var out: List[String] = []
+  var at = 0
+  while wire.byte(at) != 0 {
+    let end = at + 1 + wire.byte(at)
+    out.push(wire.slice(at + 1, end).hex())
+    at = end
+  }
+  out.reverse()
+  out.join(" ")
+}
+
+@inline
+fn small(b: Int) -> Int {
+  b >= 65 and b <= 90 ? b + 32 : b
+}
+
+// The same bytes with small letters: the form that signatures take.
+fn lowered(wire: Bytes) -> Bytes {
+  var out: List[Byte] = wire.to_list()
+  for i in 0..out.len() {
+    // A length is under 64, so it's never taken for a capital.
+    out[i] = small(out[i])
+  }
+  out.to_bytes()
+}

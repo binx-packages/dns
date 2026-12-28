@@ -1,0 +1,25 @@
+example.test.				      3600 IN SOA	ns1.example.test. hostmaster.example.org. 2026122801 7200 1800 1209600 600
+example.test.				      3600 IN NS	ns1.example.test.
+example.test.				      3600 IN NS	ns2.example.org.
+a\032b.example.test.			      3600 IN TXT	"with ; and ( and \" and A" "two"
+a000.example.test.			      3600 IN CNAME	b00.example.test.
+a005.example.test.			      3600 IN CNAME	b05.example.test.
+a010.example.test.			      3600 IN CNAME	b0a.example.test.
+c0012.example.test.			      600 IN TXT	"n008-$-$-of-8"
+c0013.example.test.			      600 IN TXT	"n009-$-$-of-9"
+c0014.example.test.			      600 IN TXT	"n00A-$-$-of-10"
+other.elsewhere.example.test.		      3600 IN TXT	"included"
+host1.example.test.			      3600 IN A		192.0.2.1
+host2.example.test.			      3600 IN A		192.0.2.2
+host3.example.test.			      3600 IN A		192.0.2.3
+last.example.test.			      172800 IN	MX	10 mail.example.test.
+ns1.example.test.			      3600 IN A		192.0.2.1
+again.sub.example.test.			      300 IN A		192.0.2.10
+inner.deeper.sub.example.test.		      3600 IN A		192.0.2.20
+inner.deeper.sub.example.test.		      3600 IN A		192.0.2.21
+www.sub.example.test.			      3600 IN A		192.0.2.9
+www.sub.example.test.			      3600 IN AAAA	2001:db8::9
+1.1.0.0.v6.example.test.		      3600 IN PTR	host-17.example.org.
+2.1.0.0.v6.example.test.		      3600 IN PTR	host-18.example.org.
+2.1.0.0.w6.example.test.		      3600 IN PTR	host-17.example.org.
+3.1.0.0.w6.example.test.		      3600 IN PTR	host-18.example.org.

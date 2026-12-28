@@ -1,0 +1,53 @@
+/*
+  web: the same answers over HTTPS (RFC 8484), as a page of a web server.
+*/
+
+import answering.server.{Request, Server, answers}
+import asking.client
+import base64
+import http
+import messages.message.{Message}
+import wire.reading
+
+/*
+  Answers a request of the page "/dns-query", or whatever its name is:
+
+    http.serve(443, fn(r) => dns.answer_http(r, server, handler))
+
+  Only the `keys` of `server` count here: how many questions at once is up to the web server.
+*/
+fn answer_http(request: http.Request, server: Server, handler: fn(Request) -> Message!) -> http.Response {
+  let bytes = match request.method {
+    "GET" -> match base64.url_decode(request.query("dns").text() ?? "") {
+      some(b) -> b
+      none -> return http.text("the question is missing").status(400)
+    }
+    "POST" -> {
+      if (request.header("Content-Type") ?? "") != "application/dns-message" {
+        return http.text("a question is application/dns-message").status(415)
+      }
+      request.body_bytes()
+    }
+    _ -> return http.text("GET or POST").status(405).with_header("Allow", "GET, POST")
+  }
+  if bytes.len() > 65535 {
+    return http.text("a question has at most 65535 bytes").status(413)
+  }
+  let out = answers(bytes, request.ip(), client.Https, server, handler)
+  if out.len() != 1 {
+    return http.text("that isn't a question").status(400)
+  }
+  http.bytes(out[0], "application/dns-message").with_header("Cache-Control", "max-age={age(out[0]) catch 0}")
+}
+
+// The shortest time to live of an answer.
+private fn age(bytes: Bytes) -> Int! {
+  let m = reading.read(bytes, false)
+  var least = -1
+  for part in [m.answers, m.authority] {
+    for r in part {
+      least = least < 0 or r.ttl < least ? r.ttl : least
+    }
+  }
+  least < 0 ? 0 : least
+}

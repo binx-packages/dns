@@ -1,0 +1,113 @@
+/*
+  cache: answers that are remembered for as long as they say (RFC 1035 and 2308), for
+  every process that has the same `Cache`.
+*/
+
+import messages.message.{Message, Record}
+import shared
+import time
+
+type Kept {
+  answer: Message
+  // When it came, in `time.now_ms()`.
+  since: Int
+}
+
+type Cache {
+  private answers: shared.Table[String, Kept]
+  // The shortest and the longest time that an answer is kept, in seconds, whatever it
+  // says itself.
+  least: Int = 0
+  most: Int = 86_400
+  // The longest time for "there's no such name".
+  most_negative: Int = 3600
+
+  // The answer, with times to live that went down meanwhile.
+  fn get(self, key: String) -> Message? {
+    match self.answers.get(key) {
+      some(kept) -> older(kept.answer, (time.now_ms() - kept.since) / 1000)
+      none -> none
+    }
+  }
+
+  fn put(self, key: String, answer: Message) {
+    let seconds = self.life(answer)
+    if seconds > 0 {
+      self.answers.put_for(key, Kept(answer, time.now_ms()), seconds * 1000)
+    }
+  }
+
+  // Forgets everything.
+  fn clear(self) {
+    self.answers.clear()
+  }
+
+  // How many answers it has.
+  fn len(self) -> Int {
+    self.answers.len()
+  }
+
+  /*
+    How many seconds an answer may be kept: its shortest time to live. One without
+    records says it in the SOA record of the zone; when that is missing it isn't kept,
+    and errors aren't either.
+  */
+  private fn life(self, m: Message) -> Int {
+    let code = m.code_value()
+    if m.truncated or code != 0 and code != 3 {
+      return 0
+    }
+    var least = -1
+    for r in m.answers {
+      least = least < 0 or r.ttl < least ? r.ttl : least
+    }
+    if m.answers.len() == 0 or code == 3 {
+      var found = false
+      for r in m.authority {
+        match r.data {
+          SOA(soa) -> {
+            let ttl = soa.minimum < r.ttl ? soa.minimum : r.ttl
+            least = least < 0 or ttl < least ? ttl : least
+            found = true
+          }
+          _ -> {}
+        }
+      }
+      if not found {
+        return 0
+      }
+      return between(least, self.least, self.most_negative)
+    }
+    between(least, self.least, self.most)
+  }
+}
+
+private fn between(n: Int, least: Int, most: Int) -> Int {
+  n < least ? least : (n > most ? most : n)
+}
+
+// A cache of at most so many answers: the ones that nobody asked for go first.
+fn cache(entries: Int) -> Cache {
+  let c = Cache(shared.table())
+  c.answers.limit(entries, 1)
+  c
+}
+
+private fn older(m: Message, seconds: Int) -> Message {
+  if seconds == 0 {
+    return m
+  }
+  var out = m
+  out.answers = aged(m.answers, seconds)
+  out.authority = aged(m.authority, seconds)
+  out.additional = aged(m.additional, seconds)
+  out
+}
+
+private fn aged(records: List[Record], seconds: Int) -> List[Record] {
+  var out = records
+  for i in 0..out.len() {
+    out[i].ttl = out[i].ttl > seconds ? out[i].ttl - seconds : 0
+  }
+  out
+}

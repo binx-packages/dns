@@ -1,0 +1,16 @@
+dns, a BinX package
+Copyright 2026 Israel Pereira and the BinX contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+asking/checking.bx holds the digests of the root zone's two keys (20326 and 38696),
+which the Internet Assigned Numbers Authority (IANA) publishes for everybody to
+trust: https://data.iana.org/root-anchors/root-anchors.xml
+
+Used by the tests only, and made by the programs in tools/: what Go's
+github.com/miekg/dns 1.1.74 makes of random messages and lines of zone files
+(tests/data/messages.jsonl, damaged.jsonl and zones.jsonl), and what BIND 9.20 of the
+Internet Systems Consortium answers, signs and writes for zones made up here
+(tests/data/bind.jsonl, *.signed, keys/ and files/). The keys and certificates in
+tests/data/ are for the tests alone and protect nothing. No code of these is in this
+product.

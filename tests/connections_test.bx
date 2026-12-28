@@ -1,0 +1,421 @@
+/*
+  Connections that go wrong on purpose: pieces of a message, servers that stop in the
+  middle, transfers that aren't a zone, handlers that crash, and clients that don't read.
+*/
+
+import answering.server
+import asking.{client, stream}
+import dns
+import http
+import net
+import process
+import shared
+import time
+import wire.spelling
+
+fn failure[T](answer: T!) -> String {
+  match answer {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+fn listen() -> net.Listener {
+  net.listen_on("127.0.0.1", 0) catch e {
+    panic(e.message)
+  }
+}
+
+fn wire(m: dns.Message) -> Bytes {
+  m.write() catch e {
+    panic(e.message)
+  }
+}
+
+// ================================================================ pieces
+
+// Sends each part to who connects, a little later than the one before, and closes.
+fn give(listener: net.Listener, parts: List[Bytes]) {
+  match listener.accept() {
+    some(c) -> {
+      for p in parts {
+        let _ = c.write_bytes(p)
+        time.sleep(20)
+      }
+      c.close()
+    }
+    none -> {}
+  }
+}
+
+fn test_messages_in_pieces() -> ! {
+  let listener = listen()
+  let whole = spelling.hex("000568656c6c6f0003796f7500046162")?
+  let p = spawn give(listener, [whole.slice(0, 1), whole.slice(1, 4), whole.slice(4, 9), whole.slice(9, whole.len())])
+  let line = stream.Plain(net.connect("127.0.0.1", listener.port)?)
+  var come = stream.Incoming(line)
+  come = come.next(time.now_ms() + 2000)
+  assert_eq(come.message, "hello".to_bytes())
+  come = come.next(time.now_ms() + 2000)
+  assert_eq(come.message, "you".to_bytes())
+  assert(failure(come.next(time.now_ms() + 2000)).contains("in the middle of a message"))
+  let _ = p.wait()
+
+  // Nothing more to wait for.
+  let q = spawn give(listener, [])
+  let next = stream.Plain(net.connect("127.0.0.1", listener.port)?)
+  assert_eq(failure(stream.Incoming(next).next(time.now_ms() - 1)), "no answer came in time")
+  let closed = stream.Incoming(next).next(time.now_ms() + 2000)
+  assert_eq(closed.message, none)
+  let _ = q.wait()
+  listener.close_listener()
+}
+
+fn test_a_server_that_closes() {
+  let listener = listen()
+  let p = spawn give(listener, [])
+  let c = dns.Client("127.0.0.1", listener.port, protocol: dns.Tcp, tries: 1, timeout: 1000)
+  assert(failure(c.ask("a.test", dns.TypeA)) != "")
+  let _ = p.wait()
+  listener.close_listener()
+}
+
+// ================================================================ transfers
+
+// Answers the question of who connects with messages that have these records.
+fn transfer(listener: net.Listener, make: fn(dns.Message) -> List[dns.Message]) {
+  match listener.accept() {
+    some(conn) -> {
+      let line = stream.Plain(conn)
+      let come = stream.Incoming(line).next(time.now_ms() + 2000) catch e {
+        panic(e.message)
+      }
+      let q = dns.read(come.message ?? "".to_bytes()) catch e {
+        panic(e.message)
+      }
+      for m in make(q) {
+        line.send(wire(m), time.now_ms() + 2000) catch _ {}
+      }
+      line.close()
+    }
+    none -> {}
+  }
+}
+
+type Told {
+  parts: List[List[String]]
+  code: dns.Code = dns.NoError
+  why: String
+}
+
+fn records(lines: List[String]) -> List[dns.Record] {
+  var out: List[dns.Record] = []
+  for l in lines {
+    out.push(dns.record(l) catch e {
+      panic(e.message)
+    })
+  }
+  out
+}
+
+fn test_transfers_that_are_no_zone() {
+  let soa = "a.test. 1 IN SOA a. b. 5 1 1 1 1"
+  let www = "www.a.test. 1 IN A 192.0.2.1"
+  let cases = [
+    Told([[soa, www]], why: "closed the connection before the end"),
+    Told([], why: "closed the connection before the end"),
+    Told([[soa, www, soa, www]], why: "records came after the end of the zone"),
+    Told([[soa, "www.b.test. 1 IN A 192.0.2.1", soa]], why: "www.b.test. came, which isn't in the zone a.test."),
+    Told([[www, soa]], why: "doesn't start with its SOA record"),
+    Told([[]], why: "the server sent an empty answer"),
+    Told([[soa]], dns.Refused, "REFUSED"),
+    Told([[soa], [www, soa]], why: ""),
+  ]
+  let listener = listen()
+  for c in cases {
+    let p = spawn transfer(
+      listener,
+      fn(q: dns.Message) -> List[dns.Message] {
+        var out: List[dns.Message] = []
+        for part in c.parts {
+          var m = q.reply(c.code)
+          m.answers = records(part)
+          out.push(m)
+        }
+        out
+      },
+    )
+    let from = dns.Client("127.0.0.1", listener.port, timeout: 2000)
+    let why = failure(from.transfer("a.test"))
+    assert(why.contains(c.why) and (why == "") == (c.why == ""), "{c.why}: {why}")
+    let _ = p.wait()
+  }
+
+  // The answer to something else.
+  let p = spawn transfer(
+    listener,
+    fn(q: dns.Message) -> List[dns.Message] {
+      var m = q.reply(dns.NoError)
+      m.id = q.id ^ 1
+      [m]
+    },
+  )
+  let why = failure(dns.Client("127.0.0.1", listener.port, timeout: 2000).transfer("a.test"))
+  assert(why.contains("isn't a part of the zone"), why)
+  let _ = p.wait()
+  listener.close_listener()
+}
+
+fn test_transfers_that_nobody_signed() -> ! {
+  let key = dns.key("k.test", "bW9udHJlYWw=", dns.HmacSha256)
+  let soa = "a.test. 1 IN SOA a. b. 5 1 1 1 1"
+  let listener = listen()
+  let p = spawn sign_the_first(listener, key, records([soa]))
+  let c = dns.Client("127.0.0.1", listener.port, timeout: 2000, key: key)
+  assert_eq(failure(c.transfer("a.test")), "the last message of the zone isn't signed")
+  let _ = p.wait()
+
+  // An answer to a question that was signed.
+  let q = spawn transfer(listener, fn(q: dns.Message) -> List[dns.Message] => [q.reply(dns.NoError)])
+  var once = c
+  once.protocol = dns.Tcp
+  once.tries = 1
+  assert(failure(once.ask("a.test", dns.TypeA)).contains("isn't signed"))
+  let _ = q.wait()
+  listener.close_listener()
+}
+
+fn sign_the_first(listener: net.Listener, key: dns.Key, soa: List[dns.Record]) {
+  match listener.accept() {
+    some(conn) -> two_messages(stream.Plain(conn), key, soa) catch e {
+      panic(e.message)
+    }
+    none -> {}
+  }
+}
+
+fn two_messages(line: stream.Line, key: dns.Key, soa: List[dns.Record]) -> ! {
+  let come = stream.Incoming(line).next(time.now_ms() + 2000)
+  let checked = dns.Session(key).check(come.message ?? "".to_bytes(), time.now().unix())
+  var m = checked.message.reply(dns.NoError)
+  m.answers = soa
+  line.send(checked.session.sign(m, time.now().unix())?.bytes, time.now_ms() + 2000)?
+  line.send(m.write()?, time.now_ms() + 2000)?
+  line.close()
+}
+
+fn test_a_signed_no() -> ! {
+  // The server knows the key, and gives no zone to anybody.
+  let key = dns.key("k.test", "bW9udHJlYWw=", dns.HmacSha256)
+  let a = dns.authority([dns.read_zone("$ORIGIN a.test.\n@ 1 SOA a b 5 1 1 1 1\n")?])
+  let s = dns.serve(dns.Server(address: "127.0.0.1", port: -1, keys: [key]), a.answer)
+  let why = failure(dns.Client("127.0.0.1", s.port, key: key).transfer("a.test"))
+  assert(why.contains("REFUSED"), why)
+  s.stop()
+}
+
+// ================================================================ a zone that is followed
+
+fn test_word_that_a_zone_changed() -> ! {
+  let zone = dns.read_zone("$ORIGIN a.test.\n@ 1 SOA a b 5 1 1 1 1\nwww 1 A 192.0.2.1\n")
+  var main = dns.authority([zone])
+  main.transfer_keys = ["*"]
+  let first = dns.serve(dns.Server(address: "127.0.0.1", port: -1), main.answer)
+  let from = dns.Client("127.0.0.1", first.port)
+
+  // The copy asks for the changes as soon as it hears of them.
+  let copy = dns.copy_of("a.test", from)
+  let done: Channel[String] = channel(1)
+  var second = dns.authority([copy])
+  second.notified = fn(name: String) {
+    let _ = copy.refresh(from) catch _ { false }
+    done.send(name)
+  }
+  let s = dns.serve(dns.Server(address: "127.0.0.1", port: -1), second.answer)
+  // More changes than the main server remembers: the whole zone comes again.
+  for _ in 0..120 {
+    let _ = zone.change([], [])
+  }
+  zone.change([], [dns.record("shop.a.test. 1 IN A 192.0.2.2")?])?
+  dns.Client("127.0.0.1", s.port).notify("a.test")?
+  match done.receive_within(3000) {
+    Message(name) -> assert_eq(name, "a.test.")
+    _ -> assert(false, "nobody told the copy")
+  }
+  assert_eq(copy.serial(), 126)
+  assert_eq(copy.text(), zone.text())
+  s.stop()
+  first.stop()
+}
+
+// ================================================================ a server under pressure
+
+fn test_handlers_that_crash() -> ! {
+  // Two questions at once at most: a crash gives its place back.
+  let s = dns.serve(
+    dns.Server(address: "127.0.0.1", port: -1, max_questions: 2),
+    fn(r: dns.Request) -> dns.Message! {
+      if r.message.questions[0].name == "crash.test." {
+        panic("on purpose")
+      }
+      r.message.reply(dns.NoError)
+    },
+  )
+  let c = dns.Client("127.0.0.1", s.port, timeout: 30, tries: 1)
+  for _ in 0..5 {
+    assert(failure(c.ask("crash.test", dns.TypeA)) != "")
+  }
+  var patient = c
+  patient.timeout = 2000
+  assert_eq(patient.ask("good.test", dns.TypeA)?.code, dns.NoError)
+  s.stop()
+}
+
+fn test_a_client_that_does_not_read() -> ! {
+  let zone = dns.read_zone("$ORIGIN a.test.\n$TTL 5\n@ SOA a b 5 1 1 1 1\n$GENERATE 1-60000 a-rather-long-name-of-a-host-in-a-zone-$ A 192.0.2.1\n")
+  var a = dns.authority([zone])
+  a.transfer_keys = ["*"]
+  let s = dns.serve(dns.Server(address: "127.0.0.1", port: -1, idle: 100, max_connections: 1), a.answer)
+  let conn = net.connect("127.0.0.1", s.port)
+  let line = stream.Plain(conn)
+  for _ in 0..5 {
+    line.send(dns.query("a.test", dns.TypeAXFR)?.write()?, time.now_ms() + 1000)?
+  }
+  time.sleep(1000)
+  // The server let go of it, so there's room for the next one.
+  assert_eq(dns.Client("127.0.0.1", s.port, protocol: dns.Tcp).ask("a.test", dns.TypeSOA)?.answers.len(), 1)
+  line.close()
+  s.stop()
+}
+
+fn test_transfers_that_cannot_be_written() -> ! {
+  for data in [dns.AAAA("2001:db8::1"), dns.MX(1, "a..b")] {
+    let s = dns.serve(
+      dns.Server(address: "127.0.0.1", port: -1),
+      fn(r: dns.Request) -> dns.Message! {
+        var m = r.message.reply(dns.NoError)
+        let soa = dns.record("a.test. 1 IN SOA a. b. 5 1 1 1 1")
+        m.answers = [soa, dns.Record("a.test.", data), soa]
+        m
+      },
+    )
+    let why = failure(dns.Client("127.0.0.1", s.port).transfer("a.test"))
+    assert_eq(why.contains("SERVFAIL"), data != dns.AAAA("2001:db8::1"))
+    s.stop()
+  }
+}
+
+fn test_no_room_for_a_connection() {
+  // The first look gives nothing, as when the system has no more files to give.
+  let looks = shared.number(0)
+  let job = server.Job(dns.Server(), fn(r: dns.Request) -> dns.Message! => r.message, shared.number(0), shared.number(0))
+  let p = spawn server.accept(
+    fn() -> net.Conn? {
+      looks.add(1)
+      none
+    },
+    fn(c: net.Conn) => stream.Plain(c),
+    client.Tcp,
+    job,
+  )
+  time.sleep(100)
+  p.stop()
+  assert(looks.get() > 1 and looks.get() < 15, "{looks.get()}")
+}
+
+fn test_tls_on_one_address() -> ! {
+  let folder = "tests/data/tls"
+  var at = dns.Server(address: "127.0.0.1", port: -1, cert: "{folder}/server.pem", cert_key: "{folder}/server.key")
+  let s = dns.serve(at, fn(r: dns.Request) -> dns.Message! => r.message.reply(dns.NoError))
+  let c = dns.Client("127.0.0.1", s.port, protocol: dns.Tls, ca_file: "{folder}/ca.pem")
+  assert_eq(c.ask("a.test", dns.TypeA)?.code, dns.NoError)
+  s.stop()
+
+  // An address of another computer: it isn't silently every address of this one.
+  at.address = "192.0.2.1"
+  assert(failure(dns.serve(at, fn(r: dns.Request) -> dns.Message! => r.message)) != "")
+}
+
+fn test_a_port_is_free_again() -> ! {
+  let folder = "tests/data/tls"
+  for cert in ["", "{folder}/server.pem"] {
+    var server = dns.Server(address: "127.0.0.1", port: 25354, cert: cert, cert_key: cert == "" ? "" : "{folder}/server.key")
+    for _ in 0..3 {
+      let s = dns.serve(server, fn(r: dns.Request) -> dns.Message! => r.message.reply(dns.NoError)) catch e {
+        panic("{cert}: {e.message}")
+      }
+      s.stop()
+    }
+    server.port = 25355
+  }
+}
+
+fn test_a_port_that_is_taken() -> ! {
+  // TCP has it, UDP not: the next port is tried.
+  let taken = listen()
+  let both = server.sockets("127.0.0.1", [taken.port, 0])
+  assert(both.listener.port != taken.port)
+  assert_eq(both.socket.port(), both.listener.port)
+  both.socket.close()
+  both.listener.close_listener()
+  let why = failure(server.sockets("127.0.0.1", [taken.port]))
+  assert(why.contains("port {taken.port}"), why)
+  assert_eq(failure(server.sockets("127.0.0.1", [])), "there's no port to try")
+  taken.close_listener()
+}
+
+// ================================================================ HTTPS with its own authority
+
+fn test_https_with_an_authority_of_ones_own() -> ! {
+  let port = 25353
+  let zone = dns.read_zone("$ORIGIN a.test.\n@ 1 SOA a b 5 1 1 1 1\n")
+  let answer = dns.authority([zone]).answer
+  spawn serve_https(port, answer)
+  var c = dns.Client("https://localhost:{port}/dns-query", protocol: dns.Https, ca_file: "tests/data/tls/ca.pem")
+  c.timeout = 2000
+  var answers = -1
+  for _ in 0..100 {
+    match c.ask("a.test", dns.TypeSOA) {
+      ok(m) -> {
+        answers = m.answers.len()
+        break
+      }
+      err(_) -> time.sleep(20)
+    }
+  }
+  assert_eq(answers, 1)
+
+  // Without it nobody vouches for the certificate.
+  c.ca_file = ""
+  assert(failure(c.ask("a.test", dns.TypeSOA)) != "")
+}
+
+fn serve_https(port: Int, answer: fn(dns.Request) -> dns.Message!) {
+  let folder = "tests/data/tls"
+  http.serve_tls_with(
+    port,
+    "{folder}/server.pem",
+    "{folder}/server.key",
+    fn(r) => dns.answer_http(r, dns.Server(), answer),
+    http.Immediate,
+  ) catch e {
+    panic(e.message)
+  }
+}
+
+// ================================================================ is it an answer
+
+fn test_answers_to_other_questions() -> ! {
+  let q = dns.query("a.test", dns.TypeA)
+  var m = q.reply(dns.NoError)
+  assert(client.is_answer(m, q))
+  m.questions.push(q.questions[0])
+  assert(not client.is_answer(m, q))
+  m.questions = []
+  assert(not client.is_answer(m, q))
+  m.code = dns.FormErr
+  assert(client.is_answer(m, q))
+  m = q.reply(dns.NoError)
+  m.purpose = dns.Notify
+  assert(not client.is_answer(m, q))
+}

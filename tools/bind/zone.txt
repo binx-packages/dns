@@ -1,0 +1,49 @@
+@	IN	SOA	ns1 hostmaster 2026122801 7200 3600 1209600 600
+@	IN	NS	ns1
+@	IN	NS	ns2.elsewhere.test.
+@	IN	A	192.0.2.80
+@	IN	AAAA	2001:db8::80
+@	IN	MX	10 mail
+@	IN	MX	20 mail.elsewhere.test.
+@	IN	TXT	"v=spf1 mx -all"
+@	IN	CAA	0 issue "ca.example.net"
+@	IN	HTTPS	1 . alpn=h3,h2 ipv4hint=192.0.2.80
+ns1	IN	A	192.0.2.1
+ns1	IN	AAAA	2001:db8::1
+mail	IN	A	192.0.2.3
+mail	IN	AAAA	2001:db8::3
+mail	IN	SSHFP	4 2 123456789abcdef67890123456789abcdef67890123456789abcdef123456789
+www	IN	CNAME	web
+web	120	IN	A	192.0.2.10
+web	120	IN	A	192.0.2.11
+web	120	IN	A	192.0.2.12
+one	IN	CNAME	two
+two	IN	CNAME	three
+three	IN	CNAME	web
+away	IN	CNAME	www.elsewhere.test.
+lost	IN	CNAME	nothing
+star	IN	CNAME	x.wild
+*.wild	IN	A	192.0.2.99
+*.wild	IN	TXT	"from the star"
+known.wild	IN	A	192.0.2.98
+*.alias	IN	CNAME	web
+deep.under.many.names	IN	TXT	"there"
+montreal	IN	TXT	"Montr\195\169al" "Qu\195\169bec"
+_xmpp-server._tcp	IN	SRV	5 0 5269 mail
+_xmpp-server._tcp	IN	SRV	10 5 5269 xmpp.elsewhere.test.
+_dns.resolver	IN	SVCB	1 ns1 alpn=dot
+branch	IN	NS	ns.branch
+branch	IN	NS	ns1
+branch	IN	DS	12345 13 2 3bb7a31a8a5d2c63b2b4e6e1c4f0d9c2a1b0e9f8d7c6b5a493827160fedcba98
+ns.branch	IN	A	192.0.2.50
+host.branch	IN	A	192.0.2.51
+office	IN	NS	ns.office
+ns.office	IN	A	192.0.2.60
+ns.office	IN	AAAA	2001:db8::60
+old	IN	DNAME	new
+www.new	IN	A	192.0.2.70
+far	IN	DNAME	elsewhere.test.
+long	IN	TXT	"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+naptr	IN	NAPTR	100 50 "s" "SIP+D2U" "" _sip._udp
+place	IN	LOC	45 30 6.000 N 73 34 12.000 W 30.00m 1m 10000m 10m
+CAPITALS	IN	A	192.0.2.77

@@ -1,0 +1,97 @@
+/*
+  What a zone answers, compared with what BIND 9.20 answered to the same questions about
+  the same zone (tools/bind makes the data): a plain zone, one with NSEC, one with NSEC3.
+*/
+
+import dns
+import fs
+import json
+import wire.spelling
+
+type Line {
+  zone: String
+  question: String
+  answer: String
+}
+
+// Whether the records are the same, in any order. BIND says 0 seconds beside the SOA of
+// "no such name" when the question was about SOA records; the RFC knows nothing of it.
+fn same(mine: List[dns.Record], theirs: List[dns.Record], kind: dns.Kind) -> Bool {
+  if kind != dns.TypeSOA {
+    return sorted(mine) == sorted(theirs)
+  }
+  sorted(without_times(mine)) == sorted(without_times(theirs))
+}
+
+fn without_times(records: List[dns.Record]) -> List[dns.Record] {
+  var out = records
+  for i in 0..out.len() {
+    out[i].ttl = 0
+  }
+  out
+}
+
+// Everything BIND adds is there too. This package adds the address of every server in
+// the zone; BIND leaves those out that aren't below the part they serve.
+fn has_all(mine: List[dns.Record], theirs: List[dns.Record]) -> Bool {
+  let a = sorted(mine)
+  for r in sorted(theirs) {
+    if not a.contains(r) {
+      return false
+    }
+  }
+  true
+}
+
+fn sorted(records: List[dns.Record]) -> List[String] {
+  var out: List[String] = []
+  for r in records {
+    // BIND's capitals are those of the question.
+    out.push(r.text().lower())
+  }
+  out.sort()
+  out
+}
+
+fn load(name: String) -> dns.Zone! {
+  let file = name == "plain" ? "plain.zone" : "{name}.signed"
+  dns.read_zone(fs.read("tests/data/{file}")?)
+}
+
+fn test_answers_of_bind() -> ! {
+  let zones = {"plain": load("plain")?, "nsec": load("nsec")?, "nsec3": load("nsec3")?}
+  var wrong = 0
+  for l in fs.read("tests/data/bind.jsonl").trim().split("\n") {
+    let line: Line = json.decode(l)
+    let question = dns.read(spelling.hex(line.question)?)
+    let theirs = dns.read(spelling.hex(line.answer)?)
+    let zone = zones[line.zone] ?? panic("a zone is missing")
+    let mine = zone.answer(question)
+    var bad = mine.code != theirs.code or mine.authoritative != theirs.authoritative
+    let a = [mine.answers, mine.authority, mine.additional]
+    let b = [theirs.answers, theirs.authority, theirs.additional]
+    for i in 0..2 {
+      bad = bad or not same(a[i], b[i], question.questions[0].kind)
+    }
+    bad = bad or not has_all(a[2], b[2])
+    if bad {
+      wrong += 1
+      if wrong < 12 {
+        print("{question.questions[0].text()} {mine.code} {theirs.code} {mine.authoritative} {theirs.authoritative}")
+        for i in 0..3 {
+          for r in sorted(a[i]) {
+            if not sorted(b[i]).contains(r) {
+              print("  mine {i} {r}")
+            }
+          }
+          for r in sorted(b[i]) {
+            if not sorted(a[i]).contains(r) {
+              print("  BIND {i} {r}")
+            }
+          }
+        }
+      }
+    }
+  }
+  assert_eq(wrong, 0)
+}

@@ -1,0 +1,413 @@
+/*
+  resolver: finds what a program needs, addresses, mail servers, services, by asking
+  servers that ask others, and remembers it for as long as the answers say.
+*/
+
+import asking.{checking, system}
+import asking.cache.{Cache}
+import asking.client.{Client}
+import crypto
+import fs
+import ip
+import messages.services.{Service}
+import messages.domains
+import messages.edns.{Edns}
+import messages.kinds.{Kind}
+import messages.message.{Message, Question, Record}
+import messages.preparing
+import shared
+import wire.names
+
+// How many CNAMEs one name may lead through.
+let MAX_STEPS = 16
+
+type MailServer {
+  // Lower ones first.
+  preference: Int
+  host: String
+}
+
+type Target {
+  host: String
+  port: Int
+  priority: Int
+  weight: Int
+}
+
+type Resolver {
+  // Asked one after the other until one answers.
+  servers: List[Client]
+  cache: Cache
+  // What short names are tried with, "office.example.com.", when they have fewer than
+  // `dots` dots.
+  search: List[String] = []
+  dots: Int = 1
+  // Names with addresses that nobody has to be asked for, in small letters.
+  hosts: Map[String, List[String]] = {}
+  // Begins with another server each time.
+  rotate: Bool = false
+  // Checks the signatures of every answer itself, from the root on (DNSSEC). An answer
+  // with a wrong one is refused.
+  dnssec: Bool = false
+  // The DS or DNSKEY records to trust: the root's, unless there are others.
+  anchors: List[Record] = []
+  private turn: shared.Number
+
+  // ================================================================ answers
+
+  /*
+    The answer to a question, from the cache or from a server. "No such name" is an
+    answer too: see `code`. Unavailable when no server gives one.
+  */
+  fn ask(self, name: String, kind: Kind) -> Message! {
+    let full = domains.full(name)
+    let key = "{full.lower()} {kind.number()}{self.dnssec ? " checked" : ""}"
+    match self.cache.get(key) {
+      some(m) -> return m
+      none -> {}
+    }
+    let answer = self.dnssec ? checking.ask(self, full, kind)? : self.fetch(full, kind, false)?
+    self.cache.put(key, answer)
+    answer
+  }
+
+  // Asks the servers, without the cache.
+  fn fetch(self, name: String, kind: Kind, signed: Bool) -> Message! {
+    var question = preparing.query(name, kind)
+    if signed {
+      question.edns = Edns(dnssec: true)
+      // The checking is done here.
+      question.checking_disabled = true
+    }
+    let first = self.rotate ? self.turn.add(1) : 0
+    var last: Error? = none
+    for i in 0..self.servers.len() {
+      return said(self.servers[(first + i) % self.servers.len()], question) catch e {
+        last = e
+        continue
+      }
+    }
+    match last {
+      some(e) -> return e
+      none -> {}
+    }
+    Invalid("the resolver has no servers")
+  }
+
+  /*
+    The records of a name and a kind, behind the names that it leads to (CNAME).
+    NotFound when there's no such name, or it has no such record.
+  */
+  fn find(self, name: String, kind: Kind) -> List[Record]! {
+    var at = domains.full(name)
+    for _ in 0..MAX_STEPS {
+      let m = self.ask(at, kind)
+      var found: List[Record] = []
+      var steps = 0
+      // The servers mostly send the whole way at once.
+      while steps < MAX_STEPS {
+        found = of(m.answers, at, kind)
+        let next = alias(m.answers, at)
+        if found.len() > 0 or next == "" or kind == kinds.TypeCNAME {
+          break
+        }
+        at = next
+        steps += 1
+      }
+      if found.len() > 0 {
+        return found
+      }
+      if steps == MAX_STEPS {
+        break
+      }
+      if m.code == kinds.NXDomain {
+        return NotFound("there's no name {at}")
+      }
+      if has(m.questions, at) {
+        return NotFound("{at} has no {kind} record")
+      }
+      // The answer ends at a name of somebody else: ask for that one.
+    }
+    Unavailable("{name} leads from name to name without an end")
+  }
+
+  // ================================================================ what programs need
+
+  /*
+    The IPv4 and IPv6 addresses of a host, from `hosts` or from the servers. A short
+    name, "printer", is tried with each of `search` too. An address gives itself.
+  */
+  fn addresses(self, host: String) -> List[String]! {
+    match ip.address(host) {
+      ok(a) -> return [a.text()]
+      err(_) -> {}
+    }
+    let tried = self.names_for(host)
+    let last = tried.len() - 1
+    for name in tried.slice(0, last) {
+      let found = self.known_or_found(name) catch NotFound {
+        continue
+      }
+      return found
+    }
+    self.known_or_found(tried[last])
+  }
+
+  private fn known_or_found(self, name: String) -> List[String]! {
+    match self.hosts[name.lower()] {
+      some(all) -> all
+      none -> self.both(name)
+    }
+  }
+
+  // A and AAAA at the same time.
+  private fn both(self, name: String) -> List[String]! {
+    let second: Channel[List[String]] = channel(1)
+    spawn find_into(self, name, second)
+    match found(self, name, kinds.TypeA) {
+      ok(all) -> {
+        var out = all
+        for r in second.receive() ?? [] {
+          out.push(r)
+        }
+        out
+      }
+      err(e) -> {
+        let more = second.receive() ?? []
+        if more.len() == 0 {
+          return e
+        }
+        more
+      }
+    }
+  }
+
+  // The whole names that a name may mean, in the order to try them.
+  fn names_for(self, host: String) -> List[String]! {
+    let full = domains.full(host)
+    if names.is_absolute(host) {
+      return [full]
+    }
+    var out: List[String] = []
+    let whole_first = domains.count(full) > self.dots
+    if whole_first {
+      out.push(full)
+    }
+    for s in self.search {
+      match domains.full("{host}.{s == "." ? "" : s}") {
+        ok(name) -> out.push(name)
+        err(_) -> {}
+      }
+    }
+    if not whole_first {
+      out.push(full)
+    }
+    out
+  }
+
+  // The hosts that take the mail of a domain, in the order to try them. Without MX
+  // records it's the domain itself (RFC 5321); NotFound when it says that it takes none.
+  fn mail_servers(self, domain: String) -> List[MailServer]! {
+    let records = self.find(domain, kinds.TypeMX) catch NotFound {
+      let _ = self.addresses(names.absolute(domain, "."))?
+      return [MailServer(0, domains.full(domain)?)]
+    }
+    var out: List[MailServer] = []
+    for r in records {
+      match r.data {
+        MX(preference, host) -> out.push(MailServer(preference, host))
+        _ -> {}
+      }
+    }
+    if out.len() == 1 and out[0].host == "." {
+      return NotFound("{domain} takes no mail")
+    }
+    out.sort_by(fn(m) => m.preference)
+    out
+  }
+
+  // The texts of a name. The pieces of each are put together.
+  fn texts(self, name: String) -> List[String]! {
+    var out: List[String] = []
+    for r in self.find(name, kinds.TypeTXT) {
+      match r.data {
+        TXT(parts) -> {
+          var all: List[Byte] = []
+          for p in parts {
+            all.append(p)
+          }
+          out.push(all.to_bytes().to_string_lossy())
+        }
+        _ -> {}
+      }
+    }
+    out
+  }
+
+  /*
+    Where a service is: services("xmpp-server", "tcp", "example.com"), in the order to
+    try them. Of several with the same priority, one with twice the weight comes first
+    twice as often (RFC 2782).
+  */
+  fn services(self, service: String, protocol: String, domain: String) -> List[Target]! {
+    var all: List[Target] = []
+    for r in self.find("_{service}._{protocol}.{domain}", kinds.TypeSRV) {
+      match r.data {
+        SRV(priority, weight, port, host) -> all.push(Target(host, port, priority, weight))
+        _ -> {}
+      }
+    }
+    if all.len() == 1 and all[0].host == "." {
+      return NotFound("{domain} doesn't have the service {service}")
+    }
+    in_turn(all)
+  }
+
+  // How to reach a web site: which protocols it speaks, at which addresses (HTTPS
+  // records), the best one first.
+  fn https(self, host: String) -> List[Service]! {
+    var out: List[Service] = []
+    for r in self.find(host, kinds.TypeHTTPS) {
+      match r.data {
+        HTTPS(s) -> out.push(s)
+        _ -> {}
+      }
+    }
+    out.sort_by(fn(s) => s.priority)
+    out
+  }
+
+  // The names of an address. Whoever has the address writes them, so they prove
+  // nothing.
+  fn names_of(self, address: String) -> List[String]! {
+    var out: List[String] = []
+    for r in self.find(domains.reverse_name(address)?, kinds.TypePTR) {
+      match r.data {
+        PTR(name) -> out.push(name)
+        _ -> {}
+      }
+    }
+    out
+  }
+
+  // The servers of a zone.
+  fn servers_of(self, zone: String) -> List[String]! {
+    var out: List[String] = []
+    for r in self.find(zone, kinds.TypeNS) {
+      match r.data {
+        NS(host) -> out.push(host)
+        _ -> {}
+      }
+    }
+    out
+  }
+}
+
+// ================================================================ making one
+
+// What a server says to a question. Unavailable when it can't say.
+private fn said(server: Client, question: Message) -> Message! {
+  let answer = server.send(question)
+  if answer.code != kinds.NoError and answer.code != kinds.NXDomain {
+    return Unavailable("{server.server} can't say what {question.questions[0].name} has: {answer.code}")
+  }
+  answer
+}
+
+// A resolver that asks these servers: IP addresses, or `Client`s for other ways to ask.
+fn resolver(servers: List[String]) -> Resolver {
+  var all: List[Client] = []
+  for s in servers {
+    all.push(Client(s))
+  }
+  of_clients(all)
+}
+
+fn of_clients(servers: List[Client]) -> Resolver {
+  Resolver(servers, cache.cache(10_000), turn: shared.number(0))
+}
+
+/*
+  A resolver as this computer has it: from /etc/resolv.conf and /etc/hosts. On macOS the
+  first is only a part of the truth: a VPN's servers may be missing.
+*/
+fn system_resolver() -> Resolver! {
+  let settings = system.read_settings(fs.read("/etc/resolv.conf")?)
+  var servers: List[Client] = []
+  for s in settings.servers {
+    servers.push(Client(s, timeout: settings.timeout, tries: settings.tries))
+  }
+  var r = of_clients(servers)
+  r.search = settings.search
+  r.dots = settings.dots
+  r.rotate = settings.rotate
+  r.hosts = system.read_hosts(fs.read("/etc/hosts") catch _ { "" })
+  r
+}
+
+// ================================================================ small helpers
+
+private fn find_into(r: Resolver, name: String, out: Channel[List[String]]) {
+  out.send(found(r, name, kinds.TypeAAAA) catch[])
+}
+
+private fn found(r: Resolver, name: String, kind: Kind) -> List[String]! {
+  var out: List[String] = []
+  for r in r.find(name, kind) {
+    out.push(r.data.text())
+  }
+  out
+}
+
+private fn of(records: List[Record], name: String, kind: Kind) -> List[Record] {
+  var out: List[Record] = []
+  for r in records {
+    if r.kind() == kind and domains.same(r.name, name) {
+      out.push(r)
+    }
+  }
+  out
+}
+
+private fn has(questions: List[Question], name: String) -> Bool {
+  questions.len() == 1 and domains.same(questions[0].name, name)
+}
+
+private fn alias(records: List[Record], name: String) -> String {
+  for r in records {
+    match r.data {
+      CNAME(target) -> {
+        if domains.same(r.name, name) {
+          return target
+        }
+      }
+      _ -> {}
+    }
+  }
+  ""
+}
+
+// By priority, and inside one priority at random, by weight.
+fn in_turn(all: List[Target]) -> List[Target] {
+  var left = all
+  left.sort_by(fn(t) => t.priority)
+  var out: List[Target] = []
+  while left.len() > 0 {
+    var same = 0
+    var total = 0
+    while same < left.len() and left[same].priority == left[0].priority {
+      total += left[same].weight
+      same += 1
+    }
+    var pick = 0
+    if total > 0 {
+      var n = crypto.random_bytes(4).uint32_be(0) % total
+      while n >= left[pick].weight {
+        n -= left[pick].weight
+        pick += 1
+      }
+    }
+    out.push(left.remove_at(pick))
+  }
+  out
+}

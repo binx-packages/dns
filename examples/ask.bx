@@ -1,0 +1,39 @@
+/*
+  ask: what a name has, from this computer's name servers, or from another one.
+
+    binx run ask.bx www.example.com
+    binx run ask.bx cafe-montreal.example MX 127.0.0.1:5300
+*/
+
+import dns
+import os
+
+// The server "192.0.2.53" or "192.0.2.53:5300".
+fn server(text: String) -> dns.Client {
+  match text.find(":") {
+    some(at) -> dns.Client(text.slice(0, at), text.slice(at + 1, text.len()).to_int() ?? 53)
+    none -> dns.Client(text)
+  }
+}
+
+fn main() -> ! {
+  let args = os.args()
+  if args.len() == 0 {
+    print("binx run ask.bx NAME [KIND] [SERVER]")
+    return
+  }
+
+  let resolver = args.len() > 2 ? dns.resolver_of([server(args[2])]) : dns.system_resolver()?
+  let kind = dns.Kind.from(args.len() > 1 ? args[1].upper() : "A")
+  let answer = resolver.ask(args[0], kind) catch e {
+    print("No answer: {e.message}")
+    return
+  }
+
+  if answer.code != dns.NoError {
+    print("{args[0]}: {answer.code}")
+  }
+  for record in answer.answers {
+    print(record.text())
+  }
+}

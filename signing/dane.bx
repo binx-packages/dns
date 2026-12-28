@@ -1,0 +1,99 @@
+/*
+  dane: certificates that the DNS vouches for (RFC 6698): TLSA records, from a
+  certificate and compared with one.
+*/
+
+import crypto
+import messages.data.{Data}
+import signing.algorithms
+
+// What the certificate of a TLSA record is to the server's own one.
+enum Usage {
+  // One of the authorities above it, which must be a known one too.
+  PkixAuthority = "PKIX-TA"
+  // The server's own, which must be good for everybody else too.
+  PkixServer = "PKIX-EE"
+  // An authority that nobody else has to know.
+  DaneAuthority = "DANE-TA"
+  // The server's own, whoever signed it.
+  DaneServer = "DANE-EE"
+
+  fn number(self) -> Int {
+    match self {
+      PkixAuthority -> 0
+      PkixServer -> 1
+      DaneAuthority -> 2
+      DaneServer -> 3
+    }
+  }
+}
+
+// What of the certificate is compared.
+enum Selector {
+  WholeCertificate = "Cert"
+  // Only its public key: the record stays right when the certificate is renewed.
+  PublicKey = "SPKI"
+}
+
+enum Matching {
+  MatchesFully = "Full"
+  MatchesSha256 = "SHA2-256"
+  MatchesSha512 = "SHA2-512"
+}
+
+/*
+  The data of a TLSA record for a certificate in DER. Mostly
+  tlsa(certificate, dns.DaneServer, dns.PublicKey, dns.MatchesSha256), at the name of
+  `tlsa_name(443, "tcp", "example.com.")`.
+*/
+fn tlsa(certificate: Bytes, usage: Usage, selector: Selector, matching: Matching) -> Data! {
+  let which = selector == WholeCertificate ? 0 : 1
+  let how = match matching {
+    MatchesFully -> 0
+    MatchesSha256 -> 1
+    MatchesSha512 -> 2
+  }
+  data.TLSA(usage.number(), which, how, part(certificate, which, how)?)
+}
+
+// Whether a TLSA record's data is one of this certificate, in DER.
+fn tlsa_matches(data: Data, certificate: Bytes) -> Bool {
+  match data {
+    TLSA(_, selector, matching, bytes) -> match part(certificate, selector, matching) {
+      ok(mine) -> mine == bytes
+      err(_) -> false
+    }
+    _ -> false
+  }
+}
+
+private fn part(certificate: Bytes, selector: Int, matching: Int) -> Bytes! {
+  let chosen = match selector {
+    0 -> certificate
+    1 -> public_key(certificate)?
+    _ -> return Invalid("the selector {selector} isn't known")
+  }
+  match matching {
+    0 -> chosen
+    1 -> crypto.sha256(chosen)
+    2 -> crypto.sha512(chosen)
+    _ -> Invalid("the matching type {matching} isn't known")
+  }
+}
+
+/*
+  A certificate's SubjectPublicKeyInfo: after the version, when it is said, come the
+  serial number, the algorithm, who signed it, the times and whose it is.
+*/
+private fn public_key(certificate: Bytes) -> Bytes! {
+  let body = algorithms.inside(algorithms.inside(certificate, 0), 0)
+  var at = body.len() > 0 and body.byte(0) == 0xa0 ? algorithms.after(body, 0) : 0
+  for _ in 0..5 {
+    at = algorithms.after(body, at)
+  }
+  let end = algorithms.after(body, at)
+  if at >= end or body.byte(at) != 0x30 {
+    return Invalid("that isn't a certificate in DER")
+  }
+  body.slice(at, end)
+}

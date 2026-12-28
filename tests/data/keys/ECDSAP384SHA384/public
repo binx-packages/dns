@@ -1,0 +1,5 @@
+; This is a key-signing key, keyid 60227, for keys.test.
+; Created: 20261228205554 (Mon Dec 28 20:55:54 2026)
+; Publish: 20261228205554 (Mon Dec 28 20:55:54 2026)
+; Activate: 20261228205554 (Mon Dec 28 20:55:54 2026)
+keys.test. IN DNSKEY 257 3 14 dRYJCVBHnedonv1Z5x6wL7QWH1yevPfIvbkUWZ+w4mVjzgmdQGEkKVS8 GD+84be8jtIqU1B1SqUOlACWaHmpnsTjGhP0/WUW07BcsFfCyMEmBG3H SSHOVG4yrYgrcRoN

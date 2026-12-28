@@ -1,0 +1,18 @@
+/*
+  serve: the server that serve.sh asks, with one record as Go's in go/load.
+*/
+
+import dns
+
+fn main() -> ! {
+  let record = dns.record("www.example.test. 300 IN A 192.0.2.10")
+  let running = dns.serve(
+    dns.Server(address: "127.0.0.1", port: 15310),
+    fn(r: dns.Request) -> dns.Message! {
+      var m = r.message.reply(dns.NoError)
+      m.answers = [record]
+      m
+    },
+  )
+  running.wait()
+}

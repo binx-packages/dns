@@ -1,0 +1,198 @@
+/*
+  settings: what stands after the name in SVCB and HTTPS records, as a zone file writes
+  it: alpn="h3,h2" port="8443" ipv4hint="192.0.2.1".
+*/
+
+import base64
+import ip
+import wire.{spelling}
+
+let KEYS = ["mandatory", "alpn", "no-default-alpn", "port", "ipv4hint", "ech", "ipv6hint", "dohpath", "ohttp"]
+
+fn key_text(key: Int) -> String {
+  key < KEYS.len() ? KEYS[key] : "key{key}"
+}
+
+private fn key_number(text: String) -> Int! {
+  match KEYS.find(text) {
+    some(n) -> n
+    none -> {
+      let n = text.starts_with("key") ? text.slice(3, text.len()) : ""
+      if n == "" or n.len() > 1 and n.starts_with("0") {
+        return Invalid("\"{text}\" isn't a setting of an SVCB record")
+      }
+      spelling.number(n, 2)?.uint16_be(0)
+    }
+  }
+}
+
+// ================================================================ to texts
+
+fn texts(d: Bytes) -> List[String]! {
+  var out: List[String] = []
+  var at = 0
+  var last = -1
+  while at < d.len() {
+    if at + 4 > d.len() or at + 4 + d.uint16_be(at + 2) > d.len() {
+      return Invalid("the settings of an SVCB record are cut short")
+    }
+    let key = d.uint16_be(at)
+    if key <= last {
+      return Invalid("the settings of an SVCB record aren't in order")
+    }
+    last = key
+    let end = at + 4 + d.uint16_be(at + 2)
+    out.push(text(key, d.slice(at + 4, end)))
+    at = end
+  }
+  out
+}
+
+// One setting. A value that isn't right for its key is shown as bytes.
+fn text(key: Int, value: Bytes) -> String {
+  let size = value.len()
+  if size == 0 {
+    return key_text(key)
+  }
+  let said = match key {
+    0 -> size % 2 == 0 ? keys(value) : ""
+    1 -> protocols(value)
+    3 -> size == 2 ? "{value.uint16_be(0)}" : ""
+    4 -> size % 4 == 0 ? addresses(value, 4) : ""
+    5 -> base64.encode(value)
+    6 -> size % 16 == 0 ? addresses(value, 16) : ""
+    _ -> spelling.escape(value)
+  }
+  said == "" ? "key{key}=\"{spelling.escape(value)}\"" : "{key_text(key)}=\"{said}\""
+}
+
+private fn keys(value: Bytes) -> String {
+  var out: List[String] = []
+  for part in value.records(2) {
+    out.push(key_text(part.uint16_be(0)))
+  }
+  out.join(",")
+}
+
+private fn protocols(value: Bytes) -> String {
+  var out: List[Byte] = []
+  var at = 0
+  while at < value.len() {
+    let end = at + 1 + value.byte(at)
+    if end > value.len() or end == at + 1 {
+      return ""
+    }
+    if at > 0 {
+      out.push(44)
+    }
+    // A comma or a \ inside a protocol's name has a \ before it in the list, and the
+    // whole list is then escaped as any other text.
+    for i in at + 1..end {
+      let b = value.byte(i)
+      if b == 44 or b == 92 {
+        out.push(92)
+      }
+      out.push(b)
+    }
+    at = end
+  }
+  spelling.escape(out.to_bytes())
+}
+
+private fn addresses(value: Bytes, size: Int) -> String {
+  var out: List[String] = []
+  for part in value.records(size) {
+    let address = ip.from_bytes(part) catch _ { continue }
+    out.push(address.text())
+  }
+  out.join(",")
+}
+
+// ================================================================ to data
+
+// Of `key=value` texts, in any order.
+fn bytes(texts: List[String]) -> Bytes! {
+  var found: List[Int] = []
+  var values: List[Bytes] = []
+  for t in texts {
+    let equals = t.find("=") ?? t.len()
+    let key = key_number(t.slice(0, equals))
+    if found.contains(key) {
+      return Invalid("{key_text(key)} is there twice")
+    }
+    found.push(key)
+    var said = equals < t.len() ? t.slice(equals + 1, t.len()) : ""
+    if said.len() > 1 and said.starts_with("\"") and said.ends_with("\"") {
+      said = said.slice(1, said.len() - 1)
+    }
+    values.push(value(key, said))
+  }
+  var sorted = found
+  sorted.sort()
+  var out: List[Byte] = []
+  for key in sorted {
+    out.append(spelling.bytes_of(key, 2))
+    out.append(spelling.sized(values[found.find(key) ?? 0], 2))
+  }
+  out.to_bytes()
+}
+
+private fn value(key: Int, text: String) -> Bytes! {
+  var out: List[Byte] = []
+  match key {
+    0 -> {
+      for t in text.split(",") {
+        out.append(spelling.bytes_of(key_number(t)?, 2))
+      }
+    }
+    1 -> {
+      for name in protocol_names(spelling.unescape(text)?) {
+        if name.len() == 0 or name.len() > 255 {
+          return Invalid("a protocol in alpn has 1 to 255 bytes")
+        }
+        out.append(spelling.sized(name, 1))
+      }
+    }
+    2, 8 -> {
+      if text != "" {
+        return Invalid("{key_text(key)} has no value")
+      }
+    }
+    3 -> out.append(spelling.number(text, 2)?)
+    4, 6 -> {
+      for t in text.split(",") {
+        let address = ip.address(t)
+        if address.is_v4() != (key == 4) {
+          return Invalid("\"{t}\" can't stand in {key_text(key)}")
+        }
+        out.append(address.bytes())
+      }
+    }
+    5 -> out.append(spelling.base64_bytes(text)?)
+    _ -> out.append(spelling.unescape(text)?)
+  }
+  out.to_bytes()
+}
+
+// The names between commas, where `\,` is a comma of a name.
+private fn protocol_names(text: Bytes) -> List[Bytes] {
+  var out: List[Bytes] = []
+  var name: List[Byte] = []
+  var at = 0
+  while at < text.len() {
+    var b = text.byte(at)
+    at += 1
+    if b == 44 {
+      out.push(name.to_bytes())
+      name = []
+      continue
+    }
+    if b == 92 and at < text.len() {
+      b = text.byte(at)
+      at += 1
+    }
+    name.push(b)
+  }
+  out.push(name.to_bytes())
+  out
+}

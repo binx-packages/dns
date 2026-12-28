@@ -1,0 +1,264 @@
+/*
+  rrsets: signatures of DNSSEC (RFC 4034 and 4035): of all the records of one name and
+  one kind together, a "set".
+*/
+
+import messages.data.{Data, Dnskey, Ds, Naptr, Rrsig, Soa}
+import messages.domains
+import messages.kinds.{kind_text}
+import messages.message.{Record}
+import signing.algorithms.{Digest}
+import wire.{fields, names, writing}
+
+// ================================================================ keys
+
+// The number that signatures and DS records call a key by. Two keys may have the same.
+fn key_tag(key: Dnskey) -> Int {
+  let bytes = key_bytes(key)
+  var sum = 0
+  for i in 0..bytes.len() {
+    sum += i % 2 == 0 ? bytes.byte(i) << 8 : bytes.byte(i)
+  }
+  sum + (sum >> 16) & 0xffff
+}
+
+private fn key_bytes(key: Dnskey) -> Bytes {
+  var out: List[Byte] = [key.flags >> 8 & 255, key.flags & 255, key.protocol & 255, key.algorithm & 255]
+  out.append(key.key)
+  out.to_bytes()
+}
+
+// The DS record that the zone above has for the key of `name`.
+fn ds_of(name: String, key: Dnskey, digest: Digest) -> Ds! {
+  var data: List[Byte] = names.lowered(names.wire_of(name)).to_list()
+  data.append(key_bytes(key))
+  Ds(key_tag(key), key.algorithm, digest.number(), digest.hash(data.to_bytes()))
+}
+
+// Whether the DS is one of this key. false for a digest that isn't known here.
+fn is_of(ds: Ds, name: String, key: Dnskey) -> Bool {
+  if ds.tag != key_tag(key) or ds.algorithm != key.algorithm {
+    return false
+  }
+  match Digest.of(ds.digest_kind) {
+    some(d) -> match ds_of(name, key, d) {
+      ok(mine) -> mine.digest == ds.digest
+      err(_) -> false
+    }
+    none -> false
+  }
+}
+
+// ================================================================ the form that is signed
+
+/*
+  A kind's data with small letters in the names of the old kinds (RFC 4034, 6.2, and
+  RFC 6840, 5.1), so that a signature stays right when a server changes them.
+*/
+private fn canonical(given: Data) -> Data {
+  match given {
+    NS(host) -> data.NS(host.lower())
+    CNAME(target) -> data.CNAME(target.lower())
+    DNAME(target) -> data.DNAME(target.lower())
+    PTR(host) -> data.PTR(host.lower())
+    MX(preference, host) -> data.MX(preference, host.lower())
+    SRV(priority, weight, port, host) -> data.SRV(priority, weight, port, host.lower())
+    SOA(soa) -> data.SOA(
+      Soa(
+        soa.primary.lower(),
+        soa.mailbox.lower(),
+        soa.serial,
+        soa.refresh,
+        soa.retry,
+        soa.expire,
+        soa.minimum,
+      )
+    )
+    NAPTR(rule) -> data.NAPTR(
+      Naptr(rule.order, rule.preference, rule.flags, rule.services, rule.regexp, rule.replacement.lower())
+    )
+    Fields(kind, texts) -> {
+      // Only the kinds of RFC 4034's list; those after it keep their capitals.
+      let n = kind.number()
+      let layout = fields.layout_of(n)
+      if n > 38 {
+        return given
+      }
+      var out = texts
+      for i in 0..out.len() {
+        let letter = i < layout.len() ? layout.byte(i) : 0
+        if letter == 110 or letter == 78 {
+          out[i] = out[i].lower()
+        }
+      }
+      data.Fields(kind, out)
+    }
+    _ -> given
+  }
+}
+
+private fn before(a: Bytes, b: Bytes) -> Bool {
+  let both = a.len() < b.len() ? a.len() : b.len()
+  for i in 0..both {
+    if a.byte(i) != b.byte(i) {
+      return a.byte(i) < b.byte(i)
+    }
+  }
+  a.len() < b.len()
+}
+
+// What is signed: the signature's own fields, then each record in its one form, in
+// the order of their data, those that are twice there once.
+private fn signed_data(sig: Rrsig, name: String, class: Int, records: List[Record]) -> Bytes! {
+  var parts: List[Bytes] = []
+  for r in records {
+    parts.push(writing.data_bytes(canonical(r.data)))
+  }
+  parts.sort_with(fn(a, b) => before(a, b))
+
+  var w = writing.Writer(compress: false)
+  w.signed_part(Rrsig(
+    covers: sig.covers,
+    algorithm: sig.algorithm,
+    labels: sig.labels,
+    original_ttl: sig.original_ttl,
+    expires: sig.expires,
+    starts: sig.starts,
+    tag: sig.tag,
+    signer: sig.signer.lower(),
+    signature: sig.signature,
+  ))
+
+  // A record made from *.example.com. was signed under that name.
+  let labels = domains.labels(name)
+  var owner = name.lower()
+  if sig.labels < labels.len() {
+    owner = sig.labels == 0 ? "*." : "*.{labels.slice(labels.len() - sig.labels, labels.len()).join(".").lower()}."
+  }
+  for i in 0..parts.len() {
+    let p = parts[i]
+    if i > 0 and p == parts[i - 1] {
+      continue
+    }
+    w.name(owner, false)
+    w.two(sig.covers)
+    w.two(class)
+    w.four(sig.original_ttl)
+    w.two(p.len())
+    w.out.append(p)
+  }
+  w.done()
+}
+
+// ================================================================ signing and checking
+
+/*
+  The RRSIG record of a set: records of one name and one kind. `sign` makes the
+  signature of bytes; `starts` and `expires` are seconds since 1970.
+*/
+fn signature_of(
+  records: List[Record],
+  signer: String,
+  key: Dnskey,
+  starts: Int,
+  expires: Int,
+  sign: fn(Bytes) -> Bytes!,
+) -> Record! {
+  let first = one_set(records)
+  if not domains.is_under(first.name, signer) {
+    return Invalid("{first.name} isn't in the zone {signer}")
+  }
+  let labels = domains.labels(first.name)
+  let wild = labels.len() > 0 and labels[0] == "*"
+  var sig = Rrsig(
+    covers: first.data.number(),
+    algorithm: key.algorithm,
+    labels: labels.len() - (wild ? 1 : 0),
+    original_ttl: first.ttl,
+    expires: expires & 0xffffffff,
+    starts: starts & 0xffffffff,
+    tag: key_tag(key),
+    signer: signer,
+    signature: "".to_bytes(),
+  )
+  sig.signature = sign(signed_data(sig, first.name, first.class_value(), records))
+  Record(first.name, data.RRSIG(sig), first.ttl, first.class, first.class_number)
+}
+
+// The first of the records, when all are of one name, kind, class and time to live.
+private fn one_set(records: List[Record]) -> Record! {
+  let first = match records.first() {
+    some(r) -> r
+    none -> return Invalid("there are no records to sign")
+  }
+  for r in records {
+    if r.data.number() != first.data.number() or r.class_value() != first.class_value() or not domains.same(
+      r.name,
+      first.name,
+    ) {
+      return Invalid(
+        "a signature is of the records of one name and kind, and there are {first.name} {kind_text(first.data.number())} and {r.name} {kind_text(r.data.number())}"
+      )
+    }
+  }
+  first
+}
+
+/*
+  Checks that the RRSIG record `signature` signs `records` by the key of the DNSKEY
+  record `key`, at the moment `at` (seconds since 1970). Invalid says what's wrong.
+
+  It says nothing about whether the key is to be trusted: that takes the chain from the
+  root, as `Resolver` checks it with `dnssec: true`.
+*/
+fn check(signature: Record, key: Record, records: List[Record], at: Int) -> ! {
+  let first = one_set(records)
+  let sig = match signature.data {
+    RRSIG(s) -> s
+    _ -> return Invalid("{signature.name} {kind_text(signature.data.number())} isn't a signature: an RRSIG record is")
+  }
+  let dnskey = match key.data {
+    DNSKEY(k) -> k
+    _ -> return Invalid("{key.name} {kind_text(key.data.number())} isn't a key: a DNSKEY record is")
+  }
+  let what = "the signature of {first.name} {kind_text(first.data.number())}"
+  if sig.covers != first.data.number() or signature.class_value() != first.class_value() or not domains.same(
+    signature.name,
+    first.name,
+  ) {
+    return Invalid("{what} is one of {signature.name} {kind_text(sig.covers)}")
+  }
+  if not domains.is_under(first.name, sig.signer) or sig.labels > domains.count(first.name) {
+    return Invalid("{what} is by {sig.signer}, which can't sign it")
+  }
+  if (
+    sig.algorithm != dnskey.algorithm
+    or sig.tag != key_tag(dnskey)
+    or not domains.same(sig.signer, key.name)
+    or signature.class_value() != key.class_value()
+  ) {
+    return Invalid("{what} is by the key {sig.tag} of {sig.signer}, not {key_tag(dnskey)} of {key.name}")
+  }
+  if dnskey.protocol != 3 or dnskey.flags & 256 == 0 {
+    return Invalid("the key {sig.tag} of {key.name} isn't one that signs zones")
+  }
+  if not is_later(at, sig.starts) {
+    return Invalid("{what} doesn't count yet: it starts at {fields.moment_text(sig.starts)}")
+  }
+  if not is_later(sig.expires, at) {
+    return Invalid("{what} has expired at {fields.moment_text(sig.expires)}")
+  }
+  if not algorithms.works(sig.algorithm) {
+    return Invalid("{what} uses the algorithm {sig.algorithm}, which this package can't check")
+  }
+  let signed = signed_data(sig, first.name, first.class_value(), records)
+  if not algorithms.verify(sig.algorithm, dnskey.key, signed, sig.signature) {
+    return Invalid("{what} is wrong")
+  }
+}
+
+// Whether `a` is `b` or later. The moments have 32 bits and go round in 2106 (RFC
+// 1982).
+fn is_later(a: Int, b: Int) -> Bool {
+  (a - b & 0xffffffff) < 1 << 31
+}

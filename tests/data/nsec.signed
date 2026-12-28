@@ -1,0 +1,428 @@
+; File written on Mon Dec 28 18:24:25 2026
+; dnssec-signzone version 9.20.32
+nsec.test.		3600	IN SOA	ns1.nsec.test. hostmaster.nsec.test. (
+					2026122801 ; serial
+					7200       ; refresh (2 hours)
+					3600       ; retry (1 hour)
+					1209600    ; expire (2 weeks)
+					600        ; minimum (10 minutes)
+					)
+			3600	RRSIG	SOA 13 2 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					ZXVFZWcRTkAU6HqaP/HNqGd99qeADE64saMa
+					7oRBzPn7MHPljnG4wSiCD+ClOaNQ+rIrzDdh
+					qwsYY8/YijdjnQ== )
+			3600	NS	ns1.nsec.test.
+			3600	NS	ns2.elsewhere.test.
+			3600	RRSIG	NS 13 2 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					IEjx632OZCyJBErZ26yy35AQjrFo2DmB3jER
+					wP9FYkFrbuliuL8mWZVNMjzl/ZEZ8XemI6gN
+					YLh48ErU0Uke9g== )
+			3600	A	192.0.2.80
+			3600	RRSIG	A 13 2 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					UeW0DdL9RhWUe0xqxoc6p2USHfso07XYAuhk
+					tq4LYhH7BE3nGGmdDihneB48oqE94plkPGRt
+					2fbbbeTsqnGUlA== )
+			3600	MX	10 mail.nsec.test.
+			3600	MX	20 mail.elsewhere.test.
+			3600	RRSIG	MX 13 2 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					BjTJF7A+FglLheVz6Y6+asquWSr3cj8THR8Z
+					KqyNyHZF3Ar61cr/YmTdSDrqzQA19SbPFUDY
+					lVTBn1fV3PEN7w== )
+			3600	TXT	"v=spf1 mx -all"
+			3600	RRSIG	TXT 13 2 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					0nT5vb/mZOe0Excuu4ALNGW4rPyOtx9UTm9T
+					ky+eAMOkbvjDTdzpSmlpAwMHO5H2Iz8mEdoE
+					e6xon2gWOQpEEA== )
+			3600	AAAA	2001:db8::80
+			3600	RRSIG	AAAA 13 2 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					a2qZi1eitbGNKHLoTJ6AZwTa5r9L80c9iJjU
+					Jxh6HglJMVTyU5aURpjrJsZk9YAt7JVbn9eA
+					xp+ByKtaybvFdQ== )
+			600	NSEC	_xmpp-server._tcp.nsec.test. A NS SOA MX TXT AAAA RRSIG NSEC DNSKEY HTTPS CAA
+			600	RRSIG	NSEC 13 2 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					GzJqN9rsy3Gx4S58ld3T+4uve7xNDhPHGv0e
+					tZVTP4kTCqV+IsbTKxRruEoCp27AQr0HwnNv
+					e/3eLRZ/Ru+YHw== )
+			3600	DNSKEY	256 3 13 (
+					qKTNOZ0oDPhN0c05iSsO/O6+pFUvH4JQpDBm
+					DY2sfpGjhp26IqnMwxGVcXM4ldCGtUm9QBiC
+					3No3L7++4KqVGw==
+					) ; ZSK; alg = ECDSAP256SHA256 ; key id = 50093
+			3600	DNSKEY	257 3 13 (
+					m/x3tPp4XmVevbzQ5/DZJiKV5QpZ+GSkv72V
+					a3nFln/zp6A/9Xwggd2fRweCb+Tle70qZ6k2
+					nHTrFDLkmdwGzw==
+					) ; KSK; alg = ECDSAP256SHA256 ; key id = 22853
+			3600	RRSIG	DNSKEY 13 2 3600 (
+					20360101000000 20260101000000 22853 nsec.test.
+					bmj0wOzNAJ1BTrWB1fTNoJNeE+qmFl4k0MEe
+					lOfyUvTETokpA38nXbAW2bNlygP1PzXfYmWE
+					K+KLxV7vIq+6mA== )
+			3600	RRSIG	DNSKEY 13 2 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					WRVNPtfvpWF0jvO08xQJIcoiHiamuFO3zNpJ
+					8rxJoiljMH2CCZPI428J/CBbiqdT6CTcz6Aa
+					3mDWkiMypeo1aQ== )
+			3600	HTTPS	1 . alpn="h3,h2" ipv4hint=192.0.2.80
+			3600	RRSIG	HTTPS 13 2 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					aO1BBvCUQb/Zegz5cIKc09mYWxvYiLmVd99o
+					Ds9JcQMWrv7Bwdc28oIpdwc2S5Hhd0ixYFqa
+					71taFTAwYjGTbA== )
+			3600	CAA	0 issue "ca.example.net"
+			3600	RRSIG	CAA 13 2 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					M4GfEoXGIg6nwUiovmlTDDREwlB0k1rkEg5s
+					/vAGZbp/tVMB3iFnS/c1AryXCY4opTNAeDea
+					+LsFoai03Kr9Yg== )
+_xmpp-server._tcp.nsec.test. 3600 IN SRV 5 0 5269 mail.nsec.test.
+			3600	IN SRV	10 5 5269 xmpp.elsewhere.test.
+			3600	RRSIG	SRV 13 4 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					PrwZMPChlNi+z3Za0b9uFUXXIDIt5lH5JsJ3
+					uZQA1+9HbG/i0U8KPwmUmb2ASwSWVNJpqUQ7
+					CGtweMFJgsrT7Q== )
+			600	NSEC	*.alias.nsec.test. SRV RRSIG NSEC
+			600	RRSIG	NSEC 13 4 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					pFXaLd8Af84W9lEi7VDq0p2WRT6HLPc8c28D
+					ZTbbmSZZjef6TOrX2WlchIvAucEfHpgtmgF7
+					tnvsngwGwagsIw== )
+*.alias.nsec.test.	3600	IN CNAME web.nsec.test.
+			3600	RRSIG	CNAME 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					Cqq894CzgLs2VdPjVwwiOrd3IzIcGIKEzi47
+					P4SUL6fHXLoWao+Td/f5PJRsJEsJ/6Qt9ygH
+					gazzYbGladTs5Q== )
+			600	NSEC	away.nsec.test. CNAME RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					V6ihDuLZZmSW2fyWD1iYXx1OHNixpRjpT6xa
+					/f+HIrGdYmB+g/DHCQYalmCT4CNGkf+W9OuS
+					exdjKeR4cl3F3w== )
+away.nsec.test.		3600	IN CNAME www.elsewhere.test.
+			3600	RRSIG	CNAME 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					ZK+ZnT9BzWhP5tqXW4zlKiVoEBi8GzmdYKLe
+					9jjnWrGiu4LMZH+VQ+d0TZtAY/b/NdTdpYOX
+					RNQr1oQYzGORug== )
+			600	NSEC	branch.nsec.test. CNAME RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					ss6VRHWExehES2q/qFMgYH4VTHnnncbU9JZ/
+					MqQXqwGG8FPNCY6KXwIb9DDrFbbVsVhK+l9O
+					kIiBOPqKCRi99g== )
+branch.nsec.test.	3600	IN NS	ns.branch.nsec.test.
+			3600	IN NS	ns1.nsec.test.
+			3600	DS	12345 13 2 (
+					3BB7A31A8A5D2C63B2B4E6E1C4F0D9C2A1B0
+					E9F8D7C6B5A493827160FEDCBA98 )
+			3600	RRSIG	DS 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					YIArBHjjx9C3fdSTVSwtwq0F+CgkGlJa6Be6
+					ygHsBCRa9BZ2FUSRkf2pgZOPTNWprBeHHhik
+					HY3wHlZr/IJ5nA== )
+			600	NSEC	CAPITALS.nsec.test. NS DS RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					M2oU/JVnHFgD1q48l/ioys3q5CoWxWW4A09H
+					Lf48FxOllE9Oi3MoUauJOiDbq2GIgN1RhF7E
+					NeRkfs8eWA0rjw== )
+host.branch.nsec.test.	3600	IN A	192.0.2.51
+ns.branch.nsec.test.	3600	IN A	192.0.2.50
+CAPITALS.nsec.test.	3600	IN A	192.0.2.77
+			3600	RRSIG	A 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					rBbVeBn0TJNs+EvLKoTZQUF4pj/x2jDXgMRl
+					u1cu3w4jCczU39AAVw7xU4T10IiiWoReiRX/
+					72QuXCNBIfdf5Q== )
+			600	NSEC	far.nsec.test. A RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					RnAhhbTuSVxYYVu7/Gm3QBB2GWHuLWDGx9d4
+					mgZzsYyaBp01jkHz0JKLCXXgEMO0G68YBadI
+					vqgfg590sQ7GPQ== )
+far.nsec.test.		3600	IN DNAME elsewhere.test.
+			3600	RRSIG	DNAME 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					d+HzbMOfUauTBXjBezAtZo4l+mIZwDCpWr+/
+					U8hpreRIz4OuxV2rKBfsK6gBut81lZyEjEDx
+					CEDstgNrFve2Ng== )
+			600	NSEC	long.nsec.test. DNAME RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					GsGikWnsJZX9+tZ4eA33tR/IqdcumfBxi2xj
+					BZl5o1J1hqyEwRNVuZHKURz//d39rrWY6rwE
+					uO8gT2/SVoKfrw== )
+long.nsec.test.		3600	IN TXT	"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			3600	RRSIG	TXT 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					kptNdY6wpXEWKPR8xxMe04gaFWcWQdJs5cOA
+					vozPMT64dH0R1tW8TmwdLGlty0sp6kVc2uai
+					WIdhqMYELwjBtw== )
+			600	NSEC	lost.nsec.test. TXT RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					zHQHiyIswXNx8FhqXt+5p5cPQkFvLCXHGKYR
+					tDCZHd1Vcr2Ls2WGQYg9V9yAdcg4VtnVBx4D
+					AHNTK8d5uAyE/w== )
+lost.nsec.test.		3600	IN CNAME nothing.nsec.test.
+			3600	RRSIG	CNAME 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					NNacAiM64QBJW0o3FN0BtTogLu6N+YelcFk8
+					AD2Cn5ZnFb3anx4ElFSSLPtnY7kSR5B2/K8b
+					6bOBHDbxmurYhQ== )
+			600	NSEC	mail.nsec.test. CNAME RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					X+CnsqW0vqSYhaICtbnrCuv5nh/3UkEFrCuN
+					qX0e/J/R2MxL07eaLvsTg80gEDqusaPVAjy2
+					pt2mym+M55X26g== )
+mail.nsec.test.		3600	IN A	192.0.2.3
+			3600	RRSIG	A 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					RnkKqtkPgHrlku4zoxZOxD/FZW6od69cizL+
+					WQEXRelqyBLogTWjasIuoxJwfH57R1DIDIac
+					Hsv4WqCXLpCpUA== )
+			3600	AAAA	2001:db8::3
+			3600	RRSIG	AAAA 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					swlspJwd1jJ7aNPIRoIECGVZ8rkILzHXUiL6
+					dnqDdqsD8orPcBIpXwTByOdLgG7LmjLCEpbv
+					TEsnMeL7k7B4Ww== )
+			3600	SSHFP	4 2 (
+					123456789ABCDEF67890123456789ABCDEF6
+					7890123456789ABCDEF123456789 )
+			3600	RRSIG	SSHFP 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					Am7GpVMJHldKvE+QP/E/bDmP6QFd5LpEa45y
+					gRhooJE3jWhzBbnSVcYGETPX9VVvJKSusmdb
+					aJMQRNjsKYWGDQ== )
+			600	NSEC	montreal.nsec.test. A AAAA SSHFP RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					NRnme6VhL8c6EVpMInnUTAykpVCPKmUCzsuu
+					cbhOO64GuXCcUC1+KM2FgO5n8fJN868zDvZU
+					XiL4CNZNdtG2jA== )
+montreal.nsec.test.	3600	IN TXT	"Montr\195\169al" "Qu\195\169bec"
+			3600	RRSIG	TXT 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					Erj2BAaCdw7WchoZ/ADZr090RsChXpVZwreE
+					znzga24Jr2SavZJeZdEyv9cF40TeVo9I9P/r
+					buov4/T+x9zgUg== )
+			600	NSEC	deep.under.many.names.nsec.test. TXT RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					soYqB2InDfDsYK+cb2IE5HLFWw/rf6ezdOMe
+					7QiyEPNS38mwllki6uYCsJ6WAVeioUzX/lS6
+					23a5foqnO6HMjw== )
+deep.under.many.names.nsec.test. 3600 IN TXT "there"
+			3600	RRSIG	TXT 13 6 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					s8WcZz5Z9u6PdP5aoABXkVL0+2/rDh8hIoat
+					dC/2dnO0lGxCPPhN7n4+aoFJLvbGSbPrbwND
+					fPwofBwpS3kvEg== )
+			600	NSEC	naptr.nsec.test. TXT RRSIG NSEC
+			600	RRSIG	NSEC 13 6 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					MiJQsDW88XEDVvur1mBlNAJ1O5C43IJdQzu0
+					ogV9/9KuNLDnFgQA8YANsDxXLYcgOVNa3Puz
+					zg1Bfub4SjU9WA== )
+naptr.nsec.test.	3600	IN NAPTR 100 50 "s" "SIP+D2U" "" _sip._udp.nsec.test.
+			3600	RRSIG	NAPTR 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					My/NfqYXw76YSkRyPbf2I4uqpeDbJtCuhFsy
+					aPw3uQDrgLAsDnZc8CWsbuKsOe7ZkvlCoBH2
+					GC56ARsNI2iB1g== )
+			600	NSEC	www.new.nsec.test. NAPTR RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					tCZ53ER3vE9HwwN4Y+SbS5ATB6AT0Qmje6QY
+					5VWWPoKMzbYfbN6EOwHE3hSO0TMuTU9P+73/
+					baUTivm03b9RfA== )
+www.new.nsec.test.	3600	IN A	192.0.2.70
+			3600	RRSIG	A 13 4 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					vzXAwCEdVUiZwEHg1ntEfsamNt/cDTppuUCw
+					OZkhz0ksQZ1a5s36+5a5f5ORi/G7J0oyOTQj
+					0hYazc68UaJjww== )
+			600	NSEC	ns1.nsec.test. A RRSIG NSEC
+			600	RRSIG	NSEC 13 4 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					EUCI9PmWj7vHgidsz7Qxo0s9gQnjxx68mMzu
+					/nAwGxVW0kThevm9rA/erHY1cm4fOKSOEEtS
+					NZDq2UX9WxDTXw== )
+ns1.nsec.test.		3600	IN A	192.0.2.1
+			3600	RRSIG	A 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					AcnbfshhkNARY9Z1+7SNtIqjuI3zw/DylX8K
+					CJDyr42/+qkV+bfUyqsAjSjmwkRO7TU3Fmyo
+					hxUAwjSMBD06Pw== )
+			3600	AAAA	2001:db8::1
+			3600	RRSIG	AAAA 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					rcxvBgnIhImxRDgZL2H9Tg8CwTFkTxroDI2R
+					D8SsAmC+hLXrhZJ7N7/gNpNREeMLgb965zTL
+					dU1plcLm33Vs2g== )
+			600	NSEC	office.nsec.test. A AAAA RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					35VyiXiEzWxaC9u8fZTz8UWhuR6OS9BAvgTg
+					s6UfmY75vHUIiL+mN2jmgwwGxs9Mq8qI+Y8i
+					AqlyrFHIEKSebw== )
+office.nsec.test.	3600	IN NS	ns.office.nsec.test.
+			600	NSEC	old.nsec.test. NS RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					CvPjVImMXOn5VpXwbBnLEk2YceR7OkrTK0LI
+					VHHiipW6SBQv3L6O65NmxOqyztQWAoSHY8Yv
+					b2hC/b+bTNLLCg== )
+ns.office.nsec.test.	3600	IN A	192.0.2.60
+			3600	AAAA	2001:db8::60
+old.nsec.test.		3600	IN DNAME new.nsec.test.
+			3600	RRSIG	DNAME 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					ujfeX1oajzMuyW1qoTQm0zqB+cN6ECb4dZWc
+					xfkjh2T55wXb6EGEEf+SNcwP0J3SgLDl5SS4
+					wJsZ+5I1QOGTsA== )
+			600	NSEC	one.nsec.test. DNAME RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					EXShtnJ3rO9Woe0o4o0NsnucBo/h01YdMNEo
+					N2X23+U5ZiIAAi3xo0iVpRmfBLWRpTHhCEYs
+					W2dfj6QzfAbj/g== )
+one.nsec.test.		3600	IN CNAME two.nsec.test.
+			3600	RRSIG	CNAME 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					aiASzwH7BPHRHGAbOHKf2I2oawVqxxvSEIAd
+					IFxBK/wh/cn3QfQRHfMOXnx8rDy6D/Qjap+q
+					uafTnqQndNuGmg== )
+			600	NSEC	place.nsec.test. CNAME RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					y6RsLUPsdHR+mOQ6C82VDfcmmoj4B/omDFad
+					+TUgYfLOdHgkhlQ88/Gl4l/bSgs0r0ASswDi
+					xV1+n56FIQ7z+A== )
+place.nsec.test.	3600	IN LOC	45 30 6.000 N 73 34 12.000 W 30.00m 1m 10000m 10m
+			3600	RRSIG	LOC 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					/vNVziQ4aL3aWdMaGPG3KnGkaJtYv1gsM/wx
+					efYHAvbw7Gew6i0T1KeVfP2I7P8z18vNQHpr
+					pBH5+td+tdFqkQ== )
+			600	NSEC	_dns.resolver.nsec.test. LOC RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					G4MrqEwK9+PnM5NYWcUR6716JOs2KoC2cdgZ
+					in6RMAT4grUPAbIZOK90KCfUresp+gx0bd/c
+					aRn+lR7tzo32XA== )
+_dns.resolver.nsec.test. 600	IN NSEC	star.nsec.test. RRSIG NSEC SVCB
+			600	RRSIG	NSEC 13 4 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					0Shwz6mgD2RNxEai1JH31Iq1jtwkrqCXU5xu
+					buvLD7PQHEXf5tI3K86QusjxL9ZZzf7PJf4e
+					PMgsuDV4CMnH7g== )
+			3600	SVCB	1 ns1.nsec.test. alpn="dot"
+			3600	RRSIG	SVCB 13 4 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					wL5YH1q0mIEe2sP06tIvXrXCLAz9Ywmx9T1S
+					ONqCt+ErNLud2K/I0Zi0PZzAx/Msi30zNNcs
+					AWuJmC5x/Ngpew== )
+star.nsec.test.		3600	IN CNAME x.wild.nsec.test.
+			3600	RRSIG	CNAME 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					uKTQGKqB0c51p7ys7iM3iW80MwgiYvyt2Oah
+					iNT7tiWEcavbJ6/ca0W/nEt3cZ1AG54PiVMv
+					q1kyqZxp8fdVyQ== )
+			600	NSEC	three.nsec.test. CNAME RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					wpwciICDQjcpdqnnSohvMyv3WFtIEH22I4QE
+					4dRO4aUCdThqs+TnK7byBrYygU0PkwW9ujcL
+					2wchZAIX3YaIVQ== )
+three.nsec.test.	3600	IN CNAME web.nsec.test.
+			3600	RRSIG	CNAME 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					AZ8+pIsrPgJoEAyXAuvkuhXesbrQD6d3+Z4H
+					ikdLQm8qILy8/GziVL7/i5gLRi/GVdpMlo9g
+					acN15dKu1A14nA== )
+			600	NSEC	two.nsec.test. CNAME RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					rVKGB7Mj+r40ChwBeYPNKJ1tEpBGHDsVanyg
+					VD/SPi3JK5xSb0lA09bOZj5tYfXA8CHeqhF5
+					Wba2ww8VysY9/A== )
+two.nsec.test.		3600	IN CNAME three.nsec.test.
+			3600	RRSIG	CNAME 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					XCPFeDA/qZfRYimkY47RHAARpLrRSDEueYtb
+					o2qbyxUj5KE4S2P2UwvcamHWY+3f4nicbd4e
+					oeABRu6CY713iA== )
+			600	NSEC	web.nsec.test. CNAME RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					McFpOI0FRQvwbnwZ62/Xvr/3c5tm9gZI9gZR
+					XjdIUGW8e9nJWAYwVt3HSQrffu9A/09OyrYg
+					bAGuVDBxz4Rxlw== )
+web.nsec.test.		120	IN A	192.0.2.10
+			120	IN A	192.0.2.11
+			120	IN A	192.0.2.12
+			120	RRSIG	A 13 3 120 (
+					20360101000000 20260101000000 50093 nsec.test.
+					xk7nSqVF9bE9RHn2/vZduBBj5akp3WRtThdG
+					pLLlRl8u+gGN8lculYounzY3yuHrGxtEQdUr
+					TNWC2DZDRiG+9g== )
+			600	NSEC	*.wild.nsec.test. A RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					XR4svuXf28sWqGDBG5OI/IEeKc0nqNpWIktP
+					4UKrDs0VpgTuwCpNFYPq367NFkg1HF7i6k4Y
+					3zNfrR3FgnYs9Q== )
+*.wild.nsec.test.	3600	IN A	192.0.2.99
+			3600	RRSIG	A 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					Klr/aJIy4E9mLdJudDvda1j9i172vuZkc4mV
+					Y+bSwkZTB6tTDUI0hjzqqnZxAs5y8su1yj/c
+					jw1oJce+bfiPig== )
+			3600	TXT	"from the star"
+			3600	RRSIG	TXT 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					N1MXwTKM3uWcculrfnLfIGLCX8W4mgWbpN2Q
+					O0/48RUJxFIT8PEQJuZD4puTmLLOodtKkruk
+					YBfP+SaUx5OXZw== )
+			600	NSEC	known.wild.nsec.test. A TXT RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					uPQrkUV8Xj9q0tMrLjLCIt3StTOyDDJlLpgZ
+					TA8CU0LwV12F2YNItfIYWzK033GqFrR9yDD3
+					3/5uU2obuSC4fQ== )
+known.wild.nsec.test.	3600	IN A	192.0.2.98
+			3600	RRSIG	A 13 4 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					wJsXP2KRpZgzU4lTP/iQcJYRLJDTJSAZRpK7
+					bc1AfKQz9HLnsiRjv0CcI7m9UCzKDDO6EBaQ
+					+QiLaNFMzx9hog== )
+			600	NSEC	www.nsec.test. A RRSIG NSEC
+			600	RRSIG	NSEC 13 4 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					47e0/KU0A5qpQuXzi4rBHEzU+VfwC8tJdHcS
+					nTVL3HB7Gc6pq+dSj3I1LkBiwkTy15PrXUbD
+					THkaRKxdB4JhUA== )
+www.nsec.test.		3600	IN CNAME web.nsec.test.
+			3600	RRSIG	CNAME 13 3 3600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					FYA2V6MNTKWs+d9dsGsbj3LpZ9H0y710mRbF
+					oX3IzktwuSJkSWqlLmqJC/amytCiqPXhM4rv
+					tNgLhHlfFFQzxg== )
+			600	NSEC	nsec.test. CNAME RRSIG NSEC
+			600	RRSIG	NSEC 13 3 600 (
+					20360101000000 20260101000000 50093 nsec.test.
+					bYUK/yjapbGakVKigv7rmANfumTYkkbFncQk
+					TbpYpaO1jNZpkPl27UhSuLiJ09YzDzYvbK5W
+					U6xgZ/U6ACEE3w== )

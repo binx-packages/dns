@@ -1,0 +1,153 @@
+/*
+  What NSEC and NSEC3 records prove, from what BIND sent and from this package's own
+  zones: every "no such name" and "no such record" is proven, and nothing else is.
+*/
+
+import dns
+import fs
+import json
+import signing.denial
+import wire.spelling
+
+type Line {
+  zone: String
+  question: String
+  answer: String
+}
+
+fn wants_signatures(m: dns.Message) -> Bool {
+  match m.edns {
+    some(e) -> e.dnssec
+    none -> false
+  }
+}
+
+fn proofs(m: dns.Message) -> List[dns.Record] {
+  var out: List[dns.Record] = []
+  for r in m.authority {
+    if r.kind() == dns.TypeNSEC or r.kind() == dns.TypeNSEC3 {
+      out.push(r)
+    }
+  }
+  out
+}
+
+fn last_name(m: dns.Message) -> String {
+  var at = m.questions[0].name
+  if m.questions[0].kind == dns.TypeCNAME {
+    return at
+  }
+  for _ in 0..10 {
+    for r in m.answers {
+      match r.data {
+        CNAME(t) -> {
+          if dns.same_name(r.name, at) {
+            at = t
+          }
+        }
+        _ -> {}
+      }
+    }
+  }
+  at
+}
+
+fn test_proofs_of_bind() -> ! {
+  var names = 0
+  var kinds = 0
+  for l in fs.read("tests/data/bind.jsonl").trim().split("\n") {
+    let line: Line = json.decode(l)
+    let question = dns.read(spelling.hex(line.question)?)
+    if not wants_signatures(question) {
+      continue
+    }
+    let m = dns.read(spelling.hex(line.answer)?)
+    let zone = "{line.zone}.test."
+    let kind = question.questions[0].kind
+    let at = last_name(m)
+    let there = proofs(m)
+    var answered = not m.authoritative or not dns.is_under(at, zone)
+    for r in m.answers {
+      answered = answered or dns.same_name(r.name, at) and r.kind() == kind
+    }
+    let what = denial.denial(at, kind.number(), zone, there)
+    let why = "{at} {kind} {m.code} {what}\n{m.text()}"
+    if kind == dns.TypeDS and at == zone {
+      // Only the zone above can say that.
+      assert(what == denial.Unproven, why)
+    } else if m.code == dns.NXDomain {
+      assert(what == denial.NoName, why)
+      names += 1
+    } else if not answered {
+      assert(what == denial.NoKind, why)
+      kinds += 1
+    } else {
+      assert(what == denial.Unproven, why)
+    }
+
+    // A part without a signature has no DS, and that is proven too.
+    if question.questions[0].name.starts_with("office.") and not m.authoritative {
+      assert(denial.denial(question.questions[0].name, 43, zone, there) == denial.NoKind, why)
+      assert(denial.kinds_at(question.questions[0].name, zone, there).contains(2))
+    }
+  }
+  assert(names > 100)
+  assert(kinds > 500)
+}
+
+// ================================================================ what doesn't prove anything
+
+fn test_hashes_that_prove_nothing() -> ! {
+  let z = dns.read_zone("$ORIGIN a.test.\n$TTL 60\n@ SOA a b 1 2 3 4 5\n@ NS a\na A 192.0.2.1\npart NS a\nd DNAME b.\n* TXT x\n")
+  let key = dns.new_key("a.test", dns.Ed25519, dns.SignsZone)
+  z.sign([key], dns.SignOptions(nsec3: true))
+  var all: List[dns.Record] = []
+  for r in z.records() {
+    if r.kind() == dns.TypeNSEC3 {
+      all.push(r)
+    }
+  }
+  assert_eq(denial.denial("a.a.test.", 28, "a.test.", all), denial.NoKind)
+  assert_eq(denial.denial("a.a.test.", 1, "a.test.", all), denial.Unproven)
+  assert_eq(denial.denial("x.a.a.test.", 1, "a.test.", all), denial.NoName)
+  assert_eq(denial.denial("x.a.test.", 1, "a.test.", all), denial.NoKind)
+  assert(denial.covers("x.a.test.", "a.test.", all))
+  assert(not denial.covers("x.b.test.", "a.test.", all))
+
+  // Below a cut or a DNAME this zone has nothing to say.
+  assert_eq(denial.denial("x.part.a.test.", 1, "a.test.", all), denial.Unproven)
+  assert_eq(denial.denial("x.d.a.test.", 1, "a.test.", all), denial.Unproven)
+
+  // Of another zone, of an unknown hash, with too many rounds, or with none.
+  assert_eq(denial.denial("x.a.test.", 1, "b.test.", all), denial.Unproven)
+  assert_eq(denial.denial("x.a.a.test.", 1, "a.test.", [all[0]]), denial.Unproven)
+  assert_eq(denial.denial("x.a.a.test.", 1, "a.test.", changed(all, 2, 0)), denial.Unproven)
+  assert_eq(denial.denial("x.a.a.test.", 1, "a.test.", changed(all, 1, 9999)), denial.Unsigned)
+  assert_eq(denial.denial("x.a.a.test.", 1, "a.test.", []), denial.Unproven)
+  assert(not denial.covers("x.a.a.test.", "a.test.", changed(all, 1, 9999)))
+
+  // Such records beside good ones change nothing.
+  for strange in [changed(all, 1, 9999), changed(all, 2, 0)] {
+    var mixed = strange
+    for r in all {
+      mixed.push(r)
+    }
+    assert(denial.covers("x.a.a.test.", "a.test.", mixed))
+  }
+}
+
+fn changed(records: List[dns.Record], hash: Int, rounds: Int) -> List[dns.Record] {
+  var out: List[dns.Record] = []
+  for r in records {
+    match r.data {
+      NSEC3(range) -> {
+        var n = range
+        n.hash = hash
+        n.iterations = rounds
+        out.push(dns.Record(r.name, dns.NSEC3(n), r.ttl))
+      }
+      _ -> {}
+    }
+  }
+  out
+}

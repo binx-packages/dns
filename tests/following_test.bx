@@ -1,0 +1,240 @@
+/*
+  Zones that go from server to server: transfers whole and in steps, notices, updates,
+  and the signatures of all of them (TSIG).
+*/
+
+import answering.server
+import dns
+
+let ZONE = "$ORIGIN example.test.
+$TTL 300
+@ IN SOA ns1 hostmaster 7 7200 3600 1209600 60
+  IN NS ns1
+ns1 A 127.0.0.1
+www A 192.0.2.10
+$GENERATE 1-3000 host-with-a-long-name-$ A 192.0.2.7
+"
+
+let SHARED = "bW9udHJlYWwgYW5kIHF1ZWJlYyBjaXR5IHRvZ2V0aGVy"
+
+fn failure[T](answer: T!) -> String {
+  match answer {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+fn local(keys: List[dns.Key]) -> dns.Server {
+  dns.Server(address: "127.0.0.1", port: -1, workers: 1, keys: keys)
+}
+
+fn test_transfers() -> ! {
+  for mac in dns.Mac.all() {
+    let key = dns.key("transfer.example.test", SHARED, mac)
+    let zone = dns.read_zone(ZONE)
+    var a = dns.authority([zone])
+    a.transfer_keys = ["transfer.example.test"]
+    let s = dns.serve(local([key]), a.answer)
+    let with_key = dns.Client("127.0.0.1", s.port, key: key)
+
+    // The whole zone, in several messages.
+    let records = with_key.transfer("example.test")
+    assert_eq(records.len(), 3004)
+    assert_eq(records, zone.records())
+    let copy = dns.copy_of("example.test", with_key)
+    assert_eq(copy.text(), zone.text())
+    assert_eq(copy.refresh(with_key), false)
+
+    // Only what changed.
+    let gone = dns.record("www.example.test. 300 IN A 192.0.2.10")
+    let new = dns.record("shop.example.test. 60 IN A 192.0.2.11")
+    assert_eq(zone.change([gone], [new]), 8)
+    assert_eq(zone.change([], [gone]), 9)
+    match with_key.changes("example.test", 7)? {
+      Steps(changes) -> {
+        assert_eq(changes.len(), 2)
+        assert_eq(changes[0].removed, [gone])
+        assert_eq(changes[0].added, [new])
+        assert_eq(changes[1].removed.len(), 0)
+      }
+      _ -> assert(false, "steps were expected")
+    }
+    assert_eq(copy.refresh(with_key), true)
+    assert_eq(copy.text(), zone.text())
+    assert_eq(copy.serial(), 9)
+
+    // A serial number that the server doesn't know: everything again.
+    match with_key.changes("example.test", 3)? {
+      Whole(all) -> assert_eq(all.len(), 3005)
+      _ -> assert(false, "the whole zone was expected")
+    }
+
+    // The word that something changed.
+    assert_eq(failure(sent(with_key.notify("example.test"))), "")
+    assert(failure(sent(with_key.notify("other.test"))).contains("NOTAUTH"))
+
+    // Without the key, or with another secret, nothing.
+    let nobody = dns.Client("127.0.0.1", s.port)
+    assert(failure(nobody.transfer("example.test")).contains("REFUSED"))
+    let wrong = dns.key("transfer.example.test", "d3Jvbmc=", mac)
+    let thief = dns.Client("127.0.0.1", s.port, key: wrong)
+    assert(failure(thief.transfer("example.test")).contains("BADSIG"))
+    let other = dns.key("other.example.test", SHARED, mac)
+    let stranger = dns.Client("127.0.0.1", s.port, key: other)
+    assert(failure(stranger.ask("www.example.test", dns.TypeA)).contains("BADKEY"))
+    s.stop()
+  }
+}
+
+// A failure of something that gives nothing, as a value.
+fn sent(done: !) -> Bool! {
+  done?
+  true
+}
+
+fn test_updates() -> ! {
+  let key = dns.key("update.example.test", SHARED, dns.HmacSha256)
+  let zone = dns.read_zone(ZONE)
+  var a = dns.authority([zone])
+  a.update_keys = ["update.example.test"]
+  let s = dns.serve(local([key]), a.answer)
+  let c = dns.Client("127.0.0.1", s.port, key: key)
+
+  let shop = dns.Record("shop.example.test.", dns.A("192.0.2.50"), 60)
+  let more = dns.Record("shop.example.test.", dns.A("192.0.2.51"), 60)
+  let www = dns.Record("www.example.test.", dns.A("192.0.2.10"))
+  let z = "example.test"
+  let cases = [
+    // What is asked for, the code, and how many addresses the shop has then.
+    Case(dns.update(z).add(shop), dns.NoError, 1),
+    Case(dns.update(z).add(more).remove_name("host-with-a-long-name-1.example.test."), dns.NoError, 2),
+    Case(dns.update(z).remove(more), dns.NoError, 1),
+    Case(dns.update(z).if_missing("shop.example.test.").add(more), dns.YXDomain, 1),
+    Case(dns.update(z).if_name("market.example.test.").add(more), dns.NXDomain, 1),
+    Case(dns.update(z).if_kind("shop.example.test.", dns.TypeMX).add(more), dns.NXRRSet, 1),
+    Case(dns.update(z).if_missing_kind("shop.example.test.", dns.TypeA).add(more), dns.YXRRSet, 1),
+    Case(dns.update(z).if_records([more]).add(more), dns.NXRRSet, 1),
+    Case(dns.update(z).if_records([shop, more]).add(more), dns.NXRRSet, 1),
+    Case(
+      dns.update(z)
+      .if_records([shop])
+      .if_name("shop.example.test.")
+      .if_kind("shop.example.test.", dns.TypeA)
+      .if_missing("market.example.test.")
+      .if_missing_kind("shop.example.test.", dns.TypeMX)
+      .add(more),
+      dns.NoError,
+      2,
+    ),
+    Case(dns.update(z).remove_kind("shop.example.test.", dns.TypeA), dns.NoError, 0),
+    // The zone keeps its SOA and its last server.
+    Case(dns.update(z).remove_name("example.test."), dns.NoError, 0),
+    Case(dns.update(z).remove(dns.Record("example.test.", dns.NS("ns1.example.test."))), dns.NoError, 0),
+    // What can't be.
+    Case(dns.update(z).add(dns.Record("a.elsewhere.test.", dns.A("192.0.2.1"))), dns.NotZone, 0),
+    Case(dns.update(z).if_name("a.elsewhere.test."), dns.NotZone, 0),
+    Case(dns.update("elsewhere.test"), dns.NotAuth, 0),
+    Case(dns.update("www.example.test"), dns.NotAuth, 0),
+    Case(dns.update(z).add(dns.Record("www.example.test.", dns.CNAME("a."))), dns.Refused, 0),
+    Case(dns.update(z).add(dns.Record("w.example.test.", dns.Empty(1))), dns.FormErr, 0),
+    Case(dns.update(z).add(dns.Record("w.example.test.", dns.A("192.0.2.1"), 0, dns.ClassCH)), dns.FormErr, 0),
+    Case(dns.update(z).if_records([dns.Record("w.example.test.", dns.A("192.0.2.1"), 0, dns.ClassCH)]), dns.FormErr, 0),
+  ]
+  for i in 0..cases.len() {
+    let answer = c.send(cases[i].update.message()?)
+    assert(answer.code == cases[i].code, "{i}: {answer.code}")
+    assert_eq(zone.find("shop.example.test", dns.TypeA).len(), cases[i].addresses)
+  }
+  assert_eq(zone.find("www.example.test", dns.TypeA), [www_as_read(www)])
+  assert_eq(zone.at("host-with-a-long-name-1.example.test").len(), 0)
+  assert_eq(zone.at("example.test").len(), 2)
+
+  // Nobody without the key.
+  let stranger = dns.Client("127.0.0.1", s.port)
+  assert_eq(stranger.send(dns.update(z).add(shop).message()?)?.code, dns.Refused)
+  // Something that isn't an update at all.
+  var odd = dns.update(z).message()
+  odd.questions[0].kind = dns.TypeA
+  assert_eq(zone.update(odd).code, dns.FormErr)
+  s.stop()
+}
+
+type Case {
+  update: dns.ZoneUpdate
+  code: dns.Code
+  addresses: Int
+}
+
+fn www_as_read(r: dns.Record) -> dns.Record {
+  dns.Record(r.name, r.data, 300)
+}
+
+fn test_a_session_of_signed_messages() -> ! {
+  let key = dns.key("k.test", SHARED, dns.HmacSha256)
+  let q = dns.query("a.test", dns.TypeA)
+  let now = 1_800_000_000
+  let asked = dns.Session(key).sign(q, now)
+  let got = dns.Session(key).check(asked.bytes, now + 300)
+  assert(got.signed)
+  assert_eq(got.message, q)
+
+  // An answer in three messages, the middle one without a signature.
+  let first = got.session.sign(q.reply(dns.NoError), now)
+  let middle = q.reply(dns.NoError)
+  let last = after(first.session, middle.write()?).sign(q.reply(dns.NXDomain), now)
+  let a = asked.session.check(first.bytes, now)
+  let b = a.session.check(middle.write()?, now)
+  assert(not b.signed)
+  let c = b.session.check(last.bytes, now)
+  assert(c.signed)
+  assert_eq(c.message.code, dns.NXDomain)
+  // Without the middle one the last is wrong.
+  assert(failure(a.session.check(last.bytes, now)).contains("is wrong"))
+
+  // Clocks.
+  assert(failure(dns.Session(key).check(asked.bytes, now + 301)).contains("301 seconds ago"))
+  assert(failure(dns.Session(key).check(asked.bytes, now - 400)).contains("400 seconds from now"))
+  // Another question's answer, a changed byte, no signature, another key.
+  assert(failure(dns.Session(key).check(first.bytes, now)).contains("is wrong"))
+  var changed = asked.bytes.to_list()
+  changed[20] = changed[20] ^ 1
+  assert(failure(dns.Session(key).check(changed.to_bytes(), now)) != "")
+  assert_eq(failure(dns.Session(key).check(q.write()?, now)), "the message isn't signed")
+  let other = dns.key("other.test", SHARED, dns.HmacSha256)
+  assert(failure(dns.Session(other).check(asked.bytes, now)).contains("with the key k.test."))
+
+  // Too many without one.
+  var s = a.session
+  for _ in 0..99 {
+    s = s.check(middle.write()?, now)?.session
+  }
+  assert_eq(failure(s.check(middle.write()?, now)), "the message isn't signed")
+
+  // Errors that the other side signs.
+  for error in [16, 17, 18, 22, 99] {
+    let e = got.session.sign_with(q.reply(dns.NotAuth), now, error)
+    assert(failure(asked.session.check(e.bytes, now)).contains("refused the signature"))
+  }
+  assert_eq(failure(dns.key("k.test", "", dns.HmacSha256)), "the secret of the key is empty")
+  assert_eq(failure(dns.key("k.test", "***", dns.HmacSha256)), "the secret of the key isn't base64")
+  assert(failure(dns.key("k..test", SHARED, dns.HmacSha256)) != "")
+}
+
+// The session of who sent something without a signature.
+fn after(s: dns.Session, bytes: Bytes) -> dns.Session {
+  var out = s
+  out.between.push(bytes)
+  out
+}
+
+fn test_a_server_with_another_clock() -> ! {
+  let key = dns.key("k.test", SHARED, dns.HmacSha256)
+  let q = dns.query("www.example.test", dns.TypeA)
+  let handler = dns.authority([dns.read_zone(ZONE)?]).answer
+  // Signed in 2001.
+  let asked = dns.Session(key).sign(q, 1_000_000_000)
+  let out = server.answers(asked.bytes, "", dns.Udp, local([key]), handler)
+  assert_eq(out.len(), 1)
+  let why = failure(asked.session.check(out[0], 1_000_000_000))
+  assert(why.contains("BADTIME"), why)
+}

@@ -1,0 +1,147 @@
+/*
+  check: this package against a running BIND, which run.sh starts. Both are main server
+  of one zone, and have a copy of the other's.
+
+    interop/run.sh
+*/
+
+import dns
+import env
+import fs
+import time
+
+let SHARED = "bW9udHJlYWwgYW5kIHF1ZWJlYyBjaXR5IHRvZ2V0aGVy"
+let CA = "../tests/data/tls/ca.pem"
+
+// Stops the program with what is wrong.
+fn expect(right: Bool, what: String) {
+  if not right {
+    panic(what)
+  }
+  print("  {what}")
+}
+
+fn bind() -> dns.Client! {
+  dns.Client("127.0.0.1", 15300, key: dns.key("transfer.test", SHARED, dns.HmacSha256)?)
+}
+
+// Tries until it is true, ten seconds at most.
+fn soon(test: fn() -> Bool) -> Bool {
+  for _ in 0..200 {
+    if test() {
+      return true
+    }
+    time.sleep(50)
+  }
+  false
+}
+
+fn answers(c: dns.Client) -> Int {
+  let m = c.ask("www.bind.test", dns.TypeA) catch _ {
+    return 0
+  }
+  m.answers.len()
+}
+
+// ================================================================ BinX asks BIND
+
+fn asking() -> ! {
+  print("BinX asks BIND")
+  var plain = dns.Client("127.0.0.1", 15300, timeout: 500)
+  expect(soon(fn() => answers(plain) == 1), "over UDP")
+  plain.mix_capitals = true
+  expect(answers(plain) == 1, "with mixed capitals")
+  plain.protocol = dns.Tcp
+  expect(answers(plain) == 1, "over TCP")
+  expect(answers(dns.Client("127.0.0.1", 15302, protocol: dns.Tls, ca_file: CA)) == 1, "over TLS")
+  let https = dns.Client("https://localhost:15303/dns-query", protocol: dns.Https, ca_file: CA)
+  expect(soon(fn() => answers(https) == 1), "over HTTPS, from CoreDNS")
+  expect(answers(dns.Client("https://localhost:15303/dns-query", protocol: dns.Https, ca_file: CA, get: true)) == 1, "over HTTPS with GET")
+
+  let c = bind()
+  expect(c.ask("www.bind.test", dns.TypeA)?.answers.len() == 1, "signed (TSIG)")
+  let copy = dns.copy_of("bind.test", c)
+  expect(copy.records().len() == 5004, "the whole zone, signed")
+  let refused = match dns.Client("127.0.0.1", 15300).transfer("bind.test") {
+    ok(_) -> false
+    err(_) -> true
+  }
+  expect(refused, "no zone without the key")
+
+  // Updates, and only what they changed.
+  let shop = dns.record("shop.bind.test. 60 IN A 192.0.2.20")
+  let www = dns.record("www.bind.test. 300 IN A 192.0.2.10")
+  let first = dns.update("bind.test").if_name("www.bind.test").if_missing("shop.bind.test").add(shop).message()
+  expect(c.send(first)?.code == dns.NoError, "an update")
+  expect(c.send(first)?.code == dns.YXDomain, "an update whose condition isn't met")
+  expect(c.send(dns.update("bind.test").remove(www).message()?)?.code == dns.NoError, "an update that removes")
+  match c.changes("bind.test", 1)? {
+    Steps(all) -> {
+      expect(all.len() == 2, "the changes in steps")
+      expect(all[0].added[0] == shop and all[1].removed[0] == www, "the right changes")
+    }
+    _ -> panic("BIND sent no steps")
+  }
+  expect(copy.refresh(c) and copy.has("shop.bind.test") and not copy.has("www.bind.test"), "a copy that follows")
+  expect(copy.serial() == 3 and copy.text() == dns.copy_of("bind.test", c)?.text(), "the copy is the zone")
+}
+
+// ================================================================ BIND asks BinX
+
+fn answering() -> ! {
+  print("BIND copies from BinX")
+  let key = dns.key("transfer.test", SHARED, dns.HmacSha256)
+  let zone = dns.read_zone("$ORIGIN mine.test.\n$TTL 300\n@ SOA ns1 hostmaster 1 2 1 1209600 60\n@ NS ns1\nns1 A 192.0.2.1\n$GENERATE 1-5000 a-host-with-a-long-name-$ A 192.0.2.7\n")
+  var a = dns.authority([zone])
+  a.transfer_keys = ["transfer.test"]
+  let s = dns.serve(dns.Server(port: 15301, keys: [key]), a.answer)
+  let c = bind()
+  c.notify("mine.test") catch _ {}
+  let has = fn(name: String) -> Bool {
+    let m = c.ask(name, dns.TypeA) catch _ {
+      return false
+    }
+    m.answers.len() == 1
+  }
+  expect(soon(fn() => has("a-host-with-a-long-name-5000.mine.test")), "the whole zone, signed")
+
+  zone.change([dns.record("a-host-with-a-long-name-7.mine.test. 300 IN A 192.0.2.7")?], [dns.record("new.mine.test. 60 IN A 192.0.2.9")?])?
+  c.notify("mine.test")?
+  expect(soon(fn() => has("new.mine.test")), "a change, after a notice")
+  expect(not has("a-host-with-a-long-name-7.mine.test"), "and what went is gone")
+
+  // Signed now: BIND gives the signatures on, and they are right.
+  let mine = dns.new_key("mine.test", dns.EcdsaP256, dns.SignsZone)
+  zone.sign([mine], dns.SignOptions(nsec3: true))
+  c.notify("mine.test")?
+  var q = dns.query("new.mine.test", dns.TypeA)
+  q.edns = dns.Edns(dnssec: true)
+  let ask = q
+  expect(
+    soon(fn() => (c.send(ask) catch _ { dns.Message() }).answers.len() == 2),
+    "a signed zone",
+  )
+  let m = c.send(ask)
+  dns.check_signature(m.answers[1], mine.record(300), [m.answers[0]], time.now().unix())
+  let out = env.get("SIGNED") ?? ""
+  if out != "" {
+    fs.write("{out}/signed.zone", zone.text())
+    for algorithm in dns.Algorithm.all() {
+      let k = dns.new_key("mine.test", algorithm, dns.SignsZone) catch _ {
+        continue
+      }
+      for nsec3 in [false, true] {
+        let z = dns.read_zone("$ORIGIN mine.test.\n$TTL 300\n@ SOA ns1 hostmaster 1 2 1 1209600 60\n@ NS ns1\nns1 A 192.0.2.1\n@ MX 10 Mail\n* TXT x\nsub NS a.sub\na.sub A 192.0.2.3\na.b.c SRV 1 2 3 Mail\n")
+        z.sign([k], dns.SignOptions(nsec3: nsec3))
+        fs.write("{out}/{algorithm}-{nsec3 ? "nsec3" : "nsec"}.zone", z.text())
+      }
+    }
+  }
+  s.stop()
+}
+
+fn main() -> ! {
+  asking()
+  answering()
+  print("All of it is right.")
+}

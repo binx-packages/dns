@@ -1,0 +1,184 @@
+/*
+  Signatures of DNSSEC: those of BIND are found right, and the ones made here are the
+  same, where an algorithm always gives the same bytes.
+*/
+
+import dns
+import fs
+import time
+
+let NAMES = ["RSASHA256", "RSASHA512", "ECDSAP256SHA256", "ECDSAP384SHA384", "ED25519"]
+
+// The middle of 2026 to 2036, when the signatures of the files count.
+let THEN = 1_900_000_000
+
+// The records without their signatures, by name and kind.
+fn sets(records: List[dns.Record]) -> List[List[dns.Record]] {
+  var places: Map[String, Int] = {}
+  var out: List[List[dns.Record]] = []
+  for r in records {
+    if r.kind() == dns.TypeRRSIG {
+      continue
+    }
+    let name = "{r.name.lower()} {r.kind()}"
+    match places[name] {
+      some(i) -> out[i].push(r)
+      none -> {
+        places[name] = out.len()
+        out.push([r])
+      }
+    }
+  }
+  out
+}
+
+fn signature_of(records: List[dns.Record], set: List[dns.Record]) -> dns.Record? {
+  for r in records {
+    match r.data {
+      RRSIG(s) -> {
+        if s.covers == set[0].data.number() and dns.same_name(r.name, set[0].name) {
+          return r
+        }
+      }
+      _ -> {}
+    }
+  }
+  none
+}
+
+fn keys_of(records: List[dns.Record], tag: Int) -> dns.Record! {
+  for r in records {
+    match r.data {
+      DNSKEY(k) -> {
+        if dns.key_tag(k) == tag {
+          return r
+        }
+      }
+      _ -> {}
+    }
+  }
+  NotFound("no key {tag}")
+}
+
+// Checks every signature of a zone, and says how many there were.
+fn all_right(records: List[dns.Record], at: Int) -> Int! {
+  var count = 0
+  for set in sets(records) {
+    match signature_of(records, set) {
+      some(r) -> match r.data {
+        RRSIG(s) -> {
+          dns.check_signature(r, keys_of(records, s.tag)?, set, at)?
+          count += 1
+        }
+        _ -> {}
+      }
+      none -> {}
+    }
+  }
+  count
+}
+
+fn test_signatures_of_bind() -> ! {
+  for name in NAMES {
+    let records = dns.read_records(fs.read("tests/data/keys/{name}/signed")?, dns.ZoneOptions())
+    assert_eq(all_right(records, THEN), 27)
+  }
+  for name in ["nsec", "nsec3"] {
+    let records = dns.read_records(fs.read("tests/data/{name}.signed")?, dns.ZoneOptions())
+    assert(all_right(records, THEN)? > 60)
+  }
+}
+
+fn test_a_signature_has_the_time_of_what_it_signs() -> ! {
+  let zone = dns.read_zone("$ORIGIN a.test.\n@ 900 SOA a b 1 2 3 4 5\n@ 300 NS a\na 60 A 192.0.2.1\n")
+  zone.sign([dns.new_key("a.test", dns.Ed25519, dns.SignsZone)?], dns.SignOptions(nsec3: true))
+  var count = 0
+  for r in zone.records() {
+    match r.data {
+      RRSIG(s) -> {
+        assert_eq(r.ttl, s.original_ttl)
+        count += 1
+      }
+      _ -> {}
+    }
+  }
+  assert_eq(count, 7)
+}
+
+fn test_keys_of_bind() -> ! {
+  for name in NAMES {
+    let folder = "tests/data/keys/{name}"
+    let key = dns.read_key(fs.read("{folder}/public")?, fs.read("{folder}/private")?)
+    assert_eq(key.algorithm.text(), name)
+    assert(key.signs_keys())
+    assert_eq(key.zone, "keys.test.")
+
+    // The same DS records.
+    let ds = dns.read_records(fs.read("{folder}/ds")?, dns.ZoneOptions(ttl: 60))
+    assert_eq(key.ds(dns.Sha256, 60), ds[0])
+    assert_eq(key.ds(dns.Sha384, 60), ds[1])
+    assert_eq(key.ds(dns.Sha1, 60), ds[2])
+
+    // And back to a file.
+    let again = dns.read_key(key.record(3600).text(), key.private_text()?)
+    assert_eq(again.private_text(), key.private_text())
+
+    // RSA and Ed25519 always sign alike.
+    let records = dns.read_records(fs.read("{folder}/signed")?, dns.ZoneOptions())
+    for set in sets(records) {
+      match signature_of(records, set) {
+        some(theirs) -> {
+          let mine = key.sign(set, 1767225600, 2082758400)
+          dns.check_signature(mine, key.record(3600), set, THEN)?
+          if not name.starts_with("ECDSA") {
+            assert_eq(mine, theirs)
+          }
+        }
+        none -> {}
+      }
+    }
+  }
+}
+
+fn test_the_same_chains_as_bind() -> ! {
+  for name in ["nsec", "nsec3"] {
+    let bind = dns.read_zone(fs.read("tests/data/{name}.signed")?)
+    let zone = dns.read_zone(fs.read("tests/data/plain.zone")?.replace("plain.test", "{name}.test"))
+    let key = dns.new_key("{name}.test", dns.EcdsaP256, dns.SignsZone)
+    zone.sign([key], dns.SignOptions(nsec3: name == "nsec3"))
+    for owner in bind.names() {
+      for kind in [dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM] {
+        assert_eq(texts(zone.find(owner, kind)), texts(bind.find(owner, kind)))
+      }
+      // The same sets have signatures.
+      assert_eq(covered(zone.at(owner)), covered(bind.at(owner)))
+    }
+    assert_eq(zone.names().len(), bind.names().len())
+    assert(all_right(zone.records(), time.now().unix())? > 60)
+  }
+}
+
+fn texts(records: List[dns.Record]) -> List[String] {
+  var out: List[String] = []
+  for r in records {
+    // BIND writes hashes in capitals.
+    out.push(r.text().lower())
+  }
+  out
+}
+
+fn covered(records: List[dns.Record]) -> List[Int] {
+  var out: List[Int] = []
+  for r in records {
+    match r.data {
+      RRSIG(s) -> {
+        if not out.contains(s.covers) {
+          out.push(s.covers)
+        }
+      }
+      _ -> {}
+    }
+  }
+  out.sort()
+  out
+}

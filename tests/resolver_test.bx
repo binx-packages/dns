@@ -1,0 +1,513 @@
+/*
+  The resolver: what programs ask it for, its cache, and the check of signatures from a
+  root of its own, on servers that this test starts.
+*/
+
+import dns
+import shared
+import time
+
+let ZONE = "$ORIGIN example.test.
+$TTL 300
+@ IN SOA ns1 hostmaster 7 7200 3600 1209600 60
+  IN NS ns1
+  IN MX 20 backup
+  IN MX 10 mail
+  IN TXT \"hello \" \"world\"
+ns1 A 127.0.0.1
+mail A 192.0.2.3
+     AAAA 2001:db8::3
+www CNAME web
+web A 192.0.2.10
+silent MX 0 .
+six AAAA 2001:db8::6
+nohost TXT \"no address\"
+_xmpp-server._tcp SRV 5 0 5269 mail
+_xmpp-server._tcp SRV 1 9 5270 web
+_none._tcp SRV 0 0 0 .
+loop CNAME pool
+pool CNAME loop
+away CNAME www.elsewhere.test.
+site HTTPS 2 other.example.test.
+site HTTPS 1 . alpn=h2,h3
+printer.office A 192.0.2.77
+"
+
+let ELSEWHERE = "$ORIGIN elsewhere.test.
+$TTL 300
+@ IN SOA ns1 hostmaster 7 7200 3600 1209600 60
+  IN NS ns1
+www A 198.51.100.4
+"
+
+let REVERSE = "$ORIGIN 2.0.192.in-addr.arpa.
+$TTL 300
+@ IN SOA ns1.example.test. hostmaster 7 7200 3600 1209600 60
+  IN NS ns1.example.test.
+10 PTR web.example.test.
+"
+
+fn failure[T](answer: T!) -> String {
+  match answer {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+fn local() -> dns.Server {
+  dns.Server(address: "127.0.0.1", port: -1, workers: 1)
+}
+
+fn zones() -> dns.Authority! {
+  dns.authority([dns.read_zone(ZONE)?, dns.read_zone(ELSEWHERE)?, dns.read_zone(REVERSE)?])
+}
+
+// ================================================================ finding things
+
+fn test_what_programs_ask_for() -> ! {
+  let s = dns.serve(local(), zones()?.answer)
+  var r = dns.resolver_of([dns.Client("127.0.0.1", s.port)])
+  r.search = ["office.example.test.", "example.test."]
+  r.hosts = dns.read_hosts("127.0.0.1 localhost\n192.0.2.200 nas # at home\n")
+
+  assert_eq(r.addresses("mail.example.test"), ["192.0.2.3", "2001:db8::3"])
+  assert_eq(r.addresses("www.example.test"), ["192.0.2.10"])
+  assert_eq(r.addresses("away.example.test"), ["198.51.100.4"])
+  assert_eq(r.addresses("six.example.test"), ["2001:db8::6"])
+  assert_eq(r.addresses("192.0.2.9"), ["192.0.2.9"])
+  assert_eq(r.addresses("2001:DB8:0::9"), ["2001:db8::9"])
+  // Short names.
+  assert_eq(r.addresses("printer"), ["192.0.2.77"])
+  assert_eq(r.addresses("web"), ["192.0.2.10"])
+  assert_eq(r.addresses("nas."), ["192.0.2.200"])
+  assert_eq(r.names_for("web"), ["web.office.example.test.", "web.example.test.", "web."])
+  assert_eq(r.names_for("a.b.c"), ["a.b.c.", "a.b.c.office.example.test.", "a.b.c.example.test."])
+  assert_eq(r.names_for("web."), ["web."])
+
+  assert_eq(r.mail_servers("example.test"), [dns.MailServer(10, "mail.example.test."), dns.MailServer(20, "backup.example.test.")])
+  assert_eq(r.mail_servers("web.example.test"), [dns.MailServer(0, "web.example.test.")])
+  assert(failure(r.mail_servers("silent.example.test")).contains("takes no mail"))
+  assert(failure(r.mail_servers("nohost.example.test")).contains("has no"))
+
+  assert_eq(r.texts("example.test"), ["hello world"])
+  let targets = r.services("xmpp-server", "tcp", "example.test")
+  assert_eq(targets[0], dns.Target("web.example.test.", 5270, 1, 9))
+  assert_eq(targets[1], dns.Target("mail.example.test.", 5269, 5, 0))
+  assert(failure(r.services("none", "tcp", "example.test")).contains("doesn't have the service"))
+  let sites = r.https("site.example.test")
+  assert_eq(sites.len(), 2)
+  assert_eq(sites[0].priority, 1)
+  assert_eq(r.names_of("192.0.2.10"), ["web.example.test."])
+  assert_eq(r.servers_of("example.test"), ["ns1.example.test."])
+
+  // What isn't there, and what goes in circles.
+  match r.find("nothing.example.test", dns.TypeA) {
+    ok(_) -> assert(false)
+    err(NotFound) -> {}
+    err(e) -> assert(false, e.message)
+  }
+  assert(failure(r.find("nothing.example.test", dns.TypeA)).contains("there's no name nothing.example.test."))
+  assert(failure(r.find("web.example.test", dns.TypeMX)).contains("web.example.test. has no MX record"))
+  assert(failure(r.find("loop.example.test", dns.TypeA)).contains("without an end"))
+  assert_eq(r.find("www.example.test", dns.TypeCNAME)?[0].data, dns.CNAME("web.example.test."))
+  s.stop()
+}
+
+fn test_weights() -> ! {
+  // Three times the weight comes first about three times as often.
+  let zone = "$ORIGIN w.test.\n$TTL 9\n@ SOA a b 1 2 3 4 5\n_x._tcp SRV 1 30 1 a\n_x._tcp SRV 1 10 2 b\n_x._tcp SRV 0 0 3 c\n"
+  let s = dns.serve(local(), dns.authority([dns.read_zone(zone)?]).answer)
+  let r = dns.resolver_of([dns.Client("127.0.0.1", s.port)])
+  var first = 0
+  for _ in 0..2000 {
+    let t = r.services("x", "tcp", "w.test")
+    assert_eq(t.len(), 3)
+    assert_eq(t[0].port, 3)
+    first += t[1].port == 1 ? 1 : 0
+  }
+  assert(first > 1350 and first < 1650, "{first}")
+  s.stop()
+}
+
+// ================================================================ servers that fail
+
+fn test_other_servers_are_asked() -> ! {
+  let good = dns.serve(local(), zones()?.answer)
+  let bad = dns.serve(local(), fn(r: dns.Request) -> dns.Message! => Unavailable("no"))
+  let working = dns.Client("127.0.0.1", good.port)
+  let broken = dns.Client("127.0.0.1", bad.port)
+  let absent = dns.Client("127.0.0.1", 1, timeout: 50, tries: 1)
+  var r = dns.resolver_of([absent, broken, working])
+  assert_eq(r.addresses("web.example.test"), ["192.0.2.10"])
+  r.rotate = true
+  r.cache = dns.cache(0)
+  for _ in 0..3 {
+    assert_eq(r.addresses("web.example.test"), ["192.0.2.10"])
+  }
+  assert(failure(dns.resolver_of([broken]).ask("web.example.test", dns.TypeA)).contains("SERVFAIL"))
+  assert(failure(dns.resolver_of([broken]).addresses("web.example.test")).contains("SERVFAIL"))
+  assert(failure(dns.resolver_of([absent]).ask("web.example.test", dns.TypeA)) != "")
+  assert_eq(failure(dns.resolver([]).ask("web.example.test", dns.TypeA)), "the resolver has no servers")
+  assert_eq(dns.resolver(["192.0.2.1"]).servers, [dns.Client("192.0.2.1")])
+  good.stop()
+  bad.stop()
+}
+
+// ================================================================ the cache
+
+fn test_the_cache() -> ! {
+  let asked = shared.number(0)
+  let zone = dns.read_zone("$ORIGIN c.test.\n@ 9 SOA a b 1 2 3 4 1\nshort 1 A 192.0.2.1\nlong 100 A 192.0.2.1\nlong 100 A 192.0.2.2\nnever 0 A 192.0.2.3\n")
+  let h = dns.authority([zone]).answer
+  let s = dns.serve(
+    local(),
+    fn(r: dns.Request) -> dns.Message! {
+      asked.add(1)
+      h(r)
+    },
+  )
+  let r = dns.resolver_of([dns.Client("127.0.0.1", s.port)])
+  for name in ["short", "long", "nothing", "never", "short", "long", "nothing", "never", "LONG"] {
+    let _ = r.ask("{name}.c.test", dns.TypeA)
+  }
+  assert_eq(asked.get(), 5)
+  assert_eq(r.cache.len(), 3)
+  time.sleep(1100)
+
+  // Two are gone, and the times of the third went down.
+  let m = r.ask("long.c.test", dns.TypeA)
+  assert_eq(asked.get(), 5)
+  assert(m.answers[0].ttl < 100 and m.answers[0].ttl > 90)
+  assert_eq(m.answers[1].ttl, m.answers[0].ttl)
+  let _ = r.ask("short.c.test", dns.TypeA)
+  let _ = r.ask("nothing.c.test", dns.TypeA)
+  assert_eq(asked.get(), 7)
+  r.cache.clear()
+  assert_eq(r.cache.len(), 0)
+
+  // Limits of its own.
+  var longer = dns.resolver_of(r.servers)
+  longer.cache.least = 60
+  longer.cache.most_negative = 90
+  let _ = longer.ask("never.c.test", dns.TypeA)
+  let _ = longer.ask("never.c.test", dns.TypeA)
+  assert_eq(asked.get(), 8)
+
+  // What isn't an answer isn't kept.
+  let kept = r.cache.len()
+  r.cache.put("cut", dns.Message(truncated: true))
+  r.cache.put("failed", dns.Message(code: dns.ServFail))
+  r.cache.put("no time", dns.Message(code: dns.NXDomain))
+  assert_eq(r.cache.len(), kept)
+
+  // Room for ten.
+  var small = dns.resolver_of(r.servers)
+  small.cache = dns.cache(10)
+  for i in 0..100 {
+    small.cache.put("{i}", m)
+  }
+  assert(small.cache.len() <= 10)
+  s.stop()
+}
+
+// ================================================================ files of the system
+
+fn test_files_of_the_system() -> ! {
+  let s = dns.read_settings("# a comment
+domain old.test
+search office.example.test example.test ..
+nameserver 192.0.2.1 ; the first
+nameserver 2001:db8::1
+nameserver nonsense
+nameserver 192.0.2.3
+nameserver 192.0.2.4
+options ndots:2 timeout:3 attempts:4 rotate edns0 timeout:99
+options ndots:99 attempts:x
+lonely
+")
+  assert_eq(s.servers, ["192.0.2.1", "2001:db8::1", "192.0.2.3"])
+  assert_eq(s.search, ["office.example.test.", "example.test."])
+  assert_eq(s.dots, 2)
+  assert_eq(s.timeout, 3000)
+  assert_eq(s.tries, 4)
+  assert(s.rotate)
+  assert_eq(dns.read_settings("").servers, ["127.0.0.1"])
+
+  let hosts = dns.read_hosts("127.0.0.1\tlocalhost Loop\n::1 localhost\n::1 localhost\nx y\n1.2.3.4\n1.2.3.4 a..b c # d\n")
+  assert_eq(hosts["localhost."] ?? [], ["127.0.0.1", "::1"])
+  assert_eq(hosts["loop."] ?? [], ["127.0.0.1"])
+  assert_eq(hosts["c."] ?? [], ["1.2.3.4"])
+  assert_eq(hosts.len(), 3)
+  let r = dns.system_resolver()
+  assert(r.servers.len() > 0)
+}
+
+// ================================================================ signatures
+
+type World {
+  root: dns.Zone
+  zones: List[dns.Zone]
+  anchors: List[dns.Record]
+  // Of example.test.
+  key: dns.ZoneKey
+}
+
+// A root, "test.", and below it zones that are signed in different ways, or not.
+fn world() -> World! {
+  let example = dns.read_zone("{ZONE}* TXT \"any\"\nd DNAME elsewhere.test.\npart NS ns1\n")
+  let part = dns.read_zone("$ORIGIN part.example.test.\n$TTL 60\n@ SOA a b 1 2 3 4 5\n@ NS a\na A 192.0.2.33\n")
+  let elsewhere = dns.read_zone(ELSEWHERE)
+  let plain = dns.read_zone("$ORIGIN plain.test.\n$TTL 60\n@ SOA a b 1 2 3 4 5\n@ NS a\na A 192.0.2.31\n")
+  let odd = dns.read_zone("$ORIGIN odd.test.\n$TTL 60\n@ SOA a b 1 2 3 4 5\n@ NS a\na A 192.0.2.32\n")
+  let test_zone = dns.read_zone("$ORIGIN test.\n$TTL 60\n@ SOA a b 1 2 3 4 5\n@ NS a\nexample NS a\nelsewhere NS a\nplain NS a\nodd NS a\ndeep.er NS a\n")
+  let root = dns.read_zone("$ORIGIN .\n$TTL 60\n@ SOA a b 1 2 3 4 5\n@ NS a\ntest NS a\n")
+
+  // One key, and two of which one signs only the keys.
+  let one = dns.new_key("example.test", dns.EcdsaP256, dns.SignsZone)
+  let main = dns.new_key("elsewhere.test", dns.Ed25519, dns.SignsKeys)
+  let daily = dns.new_key("elsewhere.test", dns.EcdsaP384, dns.SignsZone)
+  example.sign([one], dns.SignOptions())
+  elsewhere.sign([main, daily], dns.SignOptions(nsec3: true, salt: "sel".to_bytes(), iterations: 3))
+  test_zone.add(one.ds(dns.Sha256, 60)?)
+  test_zone.add(main.ds(dns.Sha384, 60)?)
+  // An algorithm that nobody here knows: the zone counts as one without signatures.
+  test_zone.add(dns.record("odd.test. 60 IN DS 1 16 2 {"00".repeat(32)}")?)
+
+  let above = dns.new_key("test", dns.EcdsaP256, dns.SignsKeys)
+  test_zone.sign([above], dns.SignOptions(nsec3: true, opt_out: true))
+  let top = dns.new_rsa_key(".", dns.RsaSha256, dns.SignsKeys, 2048)
+  root.add(above.ds(dns.Sha256, 60)?)
+  root.sign([top], dns.SignOptions())
+  World(root, [root, test_zone, example, elsewhere, plain, odd, part], [top.ds(dns.Sha256, 60)?], one)
+}
+
+fn checking(port: Int, anchors: List[dns.Record]) -> dns.Resolver {
+  var r = dns.resolver_of([dns.Client("127.0.0.1", port)])
+  r.dnssec = true
+  r.anchors = anchors
+  r
+}
+
+fn test_answers_from_the_root_on() -> ! {
+  let w = world()
+  let s = dns.serve(local(), dns.authority(w.zones).answer)
+  let r = checking(s.port, w.anchors)
+
+  for name in ["web.example.test", "www.example.test", "www.elsewhere.test", "test", "."] {
+    let kind = name == "test" or name == "." ? dns.TypeNS : dns.TypeA
+    let m = r.ask(name, kind) catch e {
+      panic("{name}: {e.message}")
+    }
+    assert(m.authentic, name)
+    assert(m.answers.len() > 0)
+  }
+  // Nothing there, proven, and names from a `*`.
+  for name in ["a.web.example.test", "no.elsewhere.test", "b.no.elsewhere.test", "nothing"] {
+    let m = r.ask(name, dns.TypeA) catch e {
+      panic("{name}: {e.message}")
+    }
+    assert(m.authentic, name)
+    assert_eq(m.code, dns.NXDomain)
+  }
+  for name in ["web.example.test", "www.elsewhere.test", "example.test", "any.example.test"] {
+    let m = r.ask(name, dns.TypeCAA) catch e {
+      panic("{name}: {e.message}")
+    }
+    assert(m.authentic, name)
+    assert_eq(m.code, dns.NoError)
+    assert_eq(m.answers.len(), 0)
+  }
+  assert(r.ask("any.example.test", dns.TypeTXT)?.authentic)
+  assert(r.ask("example.test", dns.TypeDS)?.authentic)
+  assert_eq(r.addresses("www.d.example.test"), ["198.51.100.4"])
+  assert_eq(r.addresses("away.example.test"), ["198.51.100.4"])
+
+  // Parts without signatures, and one that can't be checked.
+  for name in ["a.plain.test", "a.odd.test", "a.part.example.test"] {
+    let m = r.ask(name, dns.TypeA) catch e {
+      panic("{name}: {e.message}")
+    }
+    assert(not m.authentic, name)
+    assert_eq(m.answers.len(), 1)
+  }
+  assert(not r.ask("none.plain.test", dns.TypeA)?.authentic)
+  // An alias asked for itself, one to a name without such a record, and a name that may be
+  // in a part without a signature that the zone doesn't speak of (opt-out).
+  assert_eq(r.ask("www.example.test", dns.TypeCNAME)?.answers.len() > 0, true)
+  assert(r.ask("www.example.test", dns.TypeMX)?.authentic)
+  assert(not r.ask("absent.test", dns.TypeA)?.authentic)
+  assert(not r.ask("absent.test", dns.TypeDS)?.authentic)
+  assert(not r.ask("deep.er.test", dns.TypeDS)?.authentic)
+  assert_eq(r.ask("example.test", dns.TypeMX)?.answers.len(), 3)
+  assert(r.ask("example.test", dns.TypeMX)?.authentic)
+  // The second time it comes from the cache.
+  assert(r.ask("web.example.test", dns.TypeA)?.authentic)
+
+  // Another root.
+  let stranger = dns.new_key(".", dns.EcdsaP256, dns.SignsKeys)
+  let wrong = checking(s.port, [stranger.ds(dns.Sha256, 60)?])
+  assert(failure(wrong.ask("web.example.test", dns.TypeA)).contains("no key of ."))
+  // The real root's keys aren't these either.
+  assert(failure(checking(s.port, []).ask("web.example.test", dns.TypeA)).contains("no key of ."))
+  // A whole key as what to trust.
+  var by_key: List[dns.Record] = []
+  for k in w.root.find(".", dns.TypeDNSKEY) {
+    by_key.push(k)
+  }
+  assert(checking(s.port, by_key).ask("web.example.test", dns.TypeA)?.authentic)
+  assert(failure(checking(s.port, [dns.record(". 1 IN A 192.0.2.1")?]).ask("test", dns.TypeNS)).contains("no key of ."))
+  s.stop()
+}
+
+fn test_changed_answers_are_refused() -> ! {
+  let w = world()
+  let h = dns.authority(w.zones).answer
+  let lie = shared.number(0)
+  let s = dns.serve(
+    local(),
+    fn(r: dns.Request) -> dns.Message! {
+      var m = h(r)?
+      let q = r.message.questions[0]
+      let name = q.name.lower()
+      match lie.get() {
+        // Another address.
+        1 -> if q.kind == dns.TypeA {
+          m.answers = with_address(m.answers)
+        }
+        // No signature.
+        2 -> if q.kind == dns.TypeA {
+          m.answers = without(m.answers, dns.TypeRRSIG)
+        }
+        // "It isn't there", without a proof.
+        3 -> if q.kind == dns.TypeA {
+          m.answers = []
+          m.code = dns.NXDomain
+        }
+        // The zone would have no keys.
+        4 -> if q.kind == dns.TypeDS and name == "example.test." {
+          m.answers = []
+          m.authority = []
+        }
+        5 -> if q.kind == dns.TypeDNSKEY and name == "example.test." {
+          m.answers = []
+        }
+        // Only that the `*` answers, without the proof that nothing nearer does.
+        7 -> if q.kind == dns.TypeTXT {
+          m.authority = []
+        }
+        // More signatures than anybody needs.
+        8 -> if q.kind == dns.TypeA {
+          for i in 0..200 {
+            m.answers.insert(0, wrong_signature(m.answers, i))
+          }
+        }
+        // Signatures of another zone among them do no harm.
+        9 -> if q.kind == dns.TypeA {
+          m.answers.insert(0, by_another(m.answers))
+        }
+        // Another alias than the one that the DNAME makes.
+        10 -> for i in 0..m.answers.len() {
+          if m.answers[i].kind() == dns.TypeCNAME {
+            m.answers[i].data = dns.CNAME("web.example.test.")
+          }
+        }
+        // A proof for another code.
+        6 -> if q.kind == dns.TypeA {
+          m.code = m.code == dns.NXDomain ? dns.NoError : dns.NXDomain
+        }
+        _ -> {}
+      }
+      m
+    },
+  )
+  let cases = [
+    Lie(1, "web.example.test", "signature"),
+    Lie(2, "web.example.test", "isn't signed by example.test."),
+    Lie(3, "web.example.test", "nothing proves"),
+    Lie(4, "web.example.test", "doesn't prove whether example.test. has a key"),
+    Lie(5, "web.example.test", "has no key"),
+    Lie(6, "no.elsewhere.test", "no such name"),
+    Lie(6, "elsewhere.test", "no such name"),
+    Lie(10, "www.d.example.test", "isn't signed"),
+    Lie(7, "any.example.test", "is only a name made from *"),
+    Lie(8, "web.example.test", "more than 120 signatures"),
+  ]
+  for c in cases {
+    lie.set(c.number)
+    let r = checking(s.port, w.anchors)
+    match r.ask(c.name, c.number == 7 ? dns.TypeTXT : dns.TypeA) {
+      ok(m) -> assert(false, "{c.number} was believed: {m.text()}")
+      err(e) -> {
+        assert(e.message.contains(c.why), "{c.number}: {e.message}")
+        assert(e.message.contains("(DNSSEC)"))
+      }
+    }
+  }
+  lie.set(9)
+  assert(checking(s.port, w.anchors).ask("web.example.test", dns.TypeA)?.authentic)
+
+  // A name of a hundred labels asks for a key at each.
+  lie.set(0)
+  let long = "a.".repeat(100)
+  let deep = dns.read_zone("$ORIGIN example.test.\n@ 9 SOA a b 1 2 3 4 5\n@ 9 NS a\n{long}example.test. 9 A 192.0.2.1\n")
+  deep.sign([w.key], dns.SignOptions())
+  let zones = [w.zones[0], w.zones[1], deep]
+  let far = dns.serve(local(), dns.authority(zones).answer)
+  let why = failure(checking(far.port, w.anchors).ask("{long}example.test", dns.TypeA))
+  assert(why.contains("more than 80 questions"), why)
+  far.stop()
+  s.stop()
+}
+
+// The signature of the answer with another byte in it.
+fn wrong_signature(records: List[dns.Record], n: Int) -> dns.Record {
+  let r = records[records.len() - 1]
+  match r.data {
+    RRSIG(sig) -> {
+      var s = sig
+      var bytes = sig.signature.to_list()
+      bytes[n % 60] = bytes[n % 60] ^ 1 + n / 60
+      s.signature = bytes.to_bytes()
+      dns.Record(r.name, dns.RRSIG(s), r.ttl)
+    }
+    _ -> r
+  }
+}
+
+fn by_another(records: List[dns.Record]) -> dns.Record {
+  let r = records[records.len() - 1]
+  match r.data {
+    RRSIG(sig) -> {
+      var s = sig
+      s.signer = "test."
+      dns.Record(r.name, dns.RRSIG(s), r.ttl)
+    }
+    _ -> r
+  }
+}
+
+type Lie {
+  number: Int
+  name: String
+  why: String
+}
+
+fn with_address(records: List[dns.Record]) -> List[dns.Record] {
+  var out = records
+  for i in 0..out.len() {
+    if out[i].kind() == dns.TypeA {
+      out[i].data = dns.A("203.0.113.66")
+    }
+  }
+  out
+}
+
+fn without(records: List[dns.Record], kind: dns.Kind) -> List[dns.Record] {
+  var out: List[dns.Record] = []
+  for r in records {
+    if r.kind() != kind {
+      out.push(r)
+    }
+  }
+  out
+}

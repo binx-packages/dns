@@ -1,0 +1,5 @@
+; This is a key-signing key, keyid 10510, for keys.test.
+; Created: 20261228205552 (Mon Dec 28 20:55:52 2026)
+; Publish: 20261228205552 (Mon Dec 28 20:55:52 2026)
+; Activate: 20261228205552 (Mon Dec 28 20:55:52 2026)
+keys.test. IN DNSKEY 257 3 8 AwEAAdhNRg/RjPirKX/5lV1GgBazOzFlJZ61oc2SriNa4TEtwJeekum1 cdcYMJiWjeSap3lqX11/6g9NsvzGAmR8UZrFIava4BQH7k2DLwn6Dlhk DPVNHmky/6SmZMBL+fNndCQrdvwQH6q7O62h6s/TbPfRzdrRhgWGTYYo 81LdiRctsexAZzt+ZU1psv9UHM/wew+sCs5CyN/K4Y3NqffFGW9+KVSw FXpfDkpqBDU5N1co664EV2Ov1RyOzAf8kYFzBJw6sn8Z3Mw3CUELzRjR NGRCt2iyuyDA7AbMsh/+C9uqaiGsPLpnDK3JgWO44ty5zChPdrz04tzs YQWaYm/NNac=

@@ -1,0 +1,448 @@
+/*
+  Messages made by a program: names, kinds, EDNS, the settings of services, and what
+  can't be written.
+*/
+
+import crypto
+import dns
+import time
+import wire.{names, spelling}
+
+fn failure[T](answer: T!) -> String {
+  match answer {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ names
+
+fn test_names() -> ! {
+  assert_eq(dns.full_name("www.Example.com"), "www.Example.com.")
+  assert_eq(dns.full_name("."), ".")
+  assert_eq(dns.full_name("a\\.b.c"), "a\\.b.c.")
+  assert_eq(dns.full_name("a\\065\\032.c"), "aA\\ .c.")
+  for bad in ["", ".a", "a..b", "a\\", "a\\25", "a\\2x5", "a\\999", "a\\256.b", "x".repeat(64), "{"x".repeat(50)}.".repeat(6)] {
+    assert(not dns.is_name(bad), bad)
+  }
+  assert(dns.is_name("{"x".repeat(63)}.".repeat(3)))
+  assert(failure(dns.full_name("")).contains("can't be empty"))
+  assert(failure(dns.full_name("{"x".repeat(50)}.".repeat(6))).contains("a text of 306 bytes isn't a name: the longest has 255 bytes"))
+  assert_eq(names.wire_of("a\\046b.c"), spelling.hex("03612e62016300")?)
+
+  assert_eq(dns.labels("www.a\\.b.com."), ["www", "a\\.b", "com"])
+  assert_eq(dns.labels("www.com"), ["www", "com"])
+  assert_eq(dns.labels("."), [])
+  assert_eq(dns.parent("www.example.com."), "example.com.")
+  assert_eq(dns.parent("com."), ".")
+  assert_eq(dns.parent("."), ".")
+  assert(dns.same_name("WWW.example.com", "www.example.com."))
+  assert(dns.is_under("a.b.c.", "B.c"))
+  assert(dns.is_under("a.b.c.", "."))
+  assert(not dns.is_under("ab.c.", "b.c."))
+  assert(not dns.is_under("a\\.b.c.", "b.c."))
+  assert_eq(dns.common_labels("www.example.com.", "mail.EXAMPLE.com."), 2)
+  assert_eq(dns.common_labels("a.", "b."), 0)
+
+  assert_eq(dns.reverse_name("192.0.2.10"), "10.2.0.192.in-addr.arpa.")
+  assert_eq(dns.reverse_name("2001:db8::1"), "1.{"0.".repeat(23)}8.b.d.0.1.0.0.2.ip6.arpa.")
+  assert(failure(dns.reverse_name("montreal")) != "")
+  assert_eq(dns.tlsa_name(443, "tcp", "example.com"), "_443._tcp.example.com.")
+  assert_eq(failure(dns.tlsa_name(0, "tcp", "example.com")), "0 isn't a port")
+  // RFC 7929, 3.
+  assert_eq(
+    dns.openpgp_name("hugh@example.com"),
+    "c93f1e400f26708f98cb19d936620da35eec8f72e57f9eec01c1afd6._openpgpkey.example.com.",
+  )
+  assert_eq(
+    dns.smimea_name("hugh@example.com"),
+    "c93f1e400f26708f98cb19d936620da35eec8f72e57f9eec01c1afd6._smimecert.example.com.",
+  )
+  assert_eq(failure(dns.smimea_name("hugh")), "\"hugh\" isn't a mail address")
+}
+
+fn test_the_order_of_names() -> ! {
+  // RFC 4034, 6.1.
+  let sorted = [
+    "example.",
+    "a.example.",
+    "yljkjljk.a.example.",
+    "Z.a.example.",
+    "zABC.a.EXAMPLE.",
+    "z.example.",
+    "\\001.z.example.",
+    "*.z.example.",
+    "\\200.z.example.",
+  ]
+  for i in 0..sorted.len() {
+    for j in 0..sorted.len() {
+      assert_eq(dns.compare_names(sorted[i], sorted[j]), i < j ? -1 : (i == j ? 0 : 1))
+    }
+  }
+  assert_eq(dns.compare_names("ab.", "a."), 1)
+}
+
+// ================================================================ kinds
+
+fn test_every_kind_has_one_number() {
+  for k in dns.Kind.all() {
+    if k != dns.TypeOther {
+      assert_eq(dns.Kind.of(k.number()), k)
+    }
+  }
+  for c in dns.Class.all() {
+    if c != dns.ClassOther {
+      assert_eq(dns.Class.of(c.number()), c)
+    }
+  }
+  for c in dns.Code.all() {
+    if c != dns.OtherCode {
+      assert_eq(dns.Code.of(c.number()), c)
+    }
+  }
+  for p in dns.Purpose.all() {
+    if p != dns.OtherPurpose {
+      assert_eq(dns.Purpose.of(p.number()), p)
+    }
+  }
+  for o in dns.OptionKind.all() {
+    if o != dns.OtherOption {
+      assert_eq(dns.OptionKind.of(o.number()), o)
+    }
+  }
+  for t in dns.Trouble.all() {
+    if t != dns.UnknownReason {
+      assert_eq(dns.Trouble.of(t.number()), t)
+    }
+  }
+  assert_eq(dns.OtherCode.number(), -1)
+  assert_eq(dns.ClassOther.number(), -1)
+  assert_eq(dns.OtherPurpose.number(), -1)
+  assert_eq(dns.TypeOther.number(), -1)
+  assert_eq(dns.OptionKind.of(999), dns.OtherOption)
+  assert_eq(dns.OtherOption.number(), -1)
+  assert_eq(dns.Trouble.of(-1), dns.UnknownReason)
+  assert_eq(dns.Trouble.of(999), dns.UnknownReason)
+}
+
+fn test_what_has_no_name_keeps_its_number() -> ! {
+  var m = dns.query("a.test", dns.TypeOther)
+  m.id = 7
+  m.questions[0].number = 65399
+  m.questions[0].class = dns.ClassOther
+  m.questions[0].class_number = 77
+  m.purpose = dns.OtherPurpose
+  m.purpose_number = 11
+  m.code = dns.OtherCode
+  m.code_number = 3000
+  m.answers = [dns.Record("a.test.", dns.Other(65399, "x".to_bytes()), 5, dns.ClassOther, 77)]
+  let again = dns.read(m.write()?)
+  assert_eq(again, m)
+  assert(again.text().contains("a.test.\t5\tCLASS77\tTYPE65399\t\\# 1 78"), again.text())
+  assert_eq(again.questions[0].text(), "a.test. CLASS77 TYPE65399")
+}
+
+// ================================================================ records
+
+fn test_records_from_text() -> ! {
+  assert_eq(dns.record("a.test. 5 IN A 1.2.3.4"), dns.Record("a.test.", dns.A("1.2.3.4"), 5))
+  assert_eq(failure(dns.record("")), "one record was expected, and there are 0")
+  assert_eq(dns.data(dns.TypeMX, "10 mail.a.test."), dns.MX(10, "mail.a.test."))
+  assert_eq(dns.txt("hello"), dns.TXT(["hello".to_bytes()]))
+  assert_eq(dns.txt(""), dns.TXT(["".to_bytes()]))
+  match dns.txt("x".repeat(600)) {
+    TXT(parts) -> assert_eq([parts[0].len(), parts[1].len(), parts[2].len()], [255, 255, 90])
+    _ -> assert(false)
+  }
+
+  // Types with defaults, so that a program says only what it needs.
+  let soa = dns.SOA(dns.Soa(primary: "ns.", mailbox: "me.", serial: 1))
+  assert_eq(soa.text(), "ns. me. 1 7200 3600 1209600 3600")
+  assert_eq(dns.NAPTR(dns.Naptr(1, 2)).text(), "1 2 \"\" \"\" \"\" .")
+  let kinds = dns.kinds_of([dns.TypeTXT, dns.TypeA, dns.TypeTXT])
+  assert_eq(kinds, [1, 16])
+  assert_eq(dns.NSEC("b.", kinds).text(), "b. A TXT")
+  assert_eq(dns.NSEC3(dns.Nsec3(next: "x".to_bytes(), kinds: kinds)).text(), "1 0 0 - f0 A TXT")
+  assert_eq(dns.NSEC3PARAM(dns.Nsec3Param()).text(), "1 0 0 -")
+  assert_eq(dns.Empty(1).text(), "\\# 0")
+
+  var m = dns.query("a.test", dns.TypeA)
+  m.answers = [dns.record("a.test. 5 IN A 1.2.3.4")?, dns.record("a.test. 5 IN TXT x")?]
+  assert_eq(m.of(dns.TypeA).len(), 1)
+  assert_eq(m.of(dns.TypeMX).len(), 0)
+  assert_eq(dns.read(m.write_uncompressed()?), m)
+}
+
+fn test_empty_data() -> ! {
+  // As in an update: a kind and no data.
+  var m = dns.query("a.test", dns.TypeA)
+  m.answers = [dns.Record("a.test.", dns.Empty(1), 0, dns.ClassANY)]
+  assert_eq(dns.read(m.write()?), m)
+  assert(m.text().contains("a.test.\t0\tANY\tA\t\\# 0"))
+}
+
+// ================================================================ EDNS
+
+fn test_edns() -> ! {
+  var m = dns.query("a.test", dns.TypeA)
+  let e = dns.Edns(dnssec: true)
+    .with(dns.ServerId, "".to_bytes())
+    .with(dns.Cookie, "12345678".to_bytes())
+    .with_subnet("198.51.100.77/24")?
+    .with_subnet("2001:db8::7/33")?
+    .with_reason(dns.DNSSECBogus, "no café")
+    .with_reason(dns.Blocked, "")
+    .with_number(65001, "xyz".to_bytes())
+    .with_padding(5)
+  m.edns = e
+  let again = dns.read(m.write()?)
+  assert_eq(again, m)
+  match again.edns {
+    some(o) -> {
+      assert_eq(o.cookie() ?? "".to_bytes(), "12345678".to_bytes())
+      assert_eq(o.subnet() ?? dns.ClientNetwork("", 0), dns.ClientNetwork("198.51.100.0", 24))
+      assert_eq(o.reasons(), [dns.Reason(6, "no café"), dns.Reason(15)])
+      assert_eq(o.reasons()[0].why().text(), "DNSSEC Bogus")
+      assert_eq(o.options[0].kind(), dns.ServerId)
+      assert_eq(o.options[6].kind(), dns.OtherOption)
+      assert_eq((o.option(dns.Padding) ?? "".to_bytes()).len(), 5)
+    }
+    none -> assert(false)
+  }
+  let text = again.text()
+  assert(text.contains("option 65001: 78797a"), text)
+
+  let none_there = dns.Edns()
+  assert(match none_there.cookie() { some(_) -> false, none -> true })
+  assert(match none_there.subnet() { some(_) -> false, none -> true })
+  assert(failure(dns.Edns().with_subnet("montreal")) != "")
+  let six = dns.Edns().with_subnet("2001:db8::7/33")
+  assert_eq(six.subnet() ?? dns.ClientNetwork("", 0), dns.ClientNetwork("2001:db8::", 33))
+
+  // Networks that a stranger can send and that aren't any.
+  for bad in ["", "000118", "00031800c63364", "00012100c6336401aa", "00011800c633", "00011800c6336401"] {
+    let b = spelling.hex(bad)
+    assert(match dns.Edns().with(dns.Subnet, b).subnet() { some(_) -> false, none -> true }, bad)
+  }
+  // Without room for a number there's no reason.
+  assert_eq(dns.Edns().with(dns.Why, "x".to_bytes()).reasons(), [])
+}
+
+// ================================================================ services
+
+fn test_settings_of_services() -> ! {
+  let s = dns.service(1, "svc.example.net.")
+    .alpn(["h2", "h3"])
+    .port(8443)
+    .hint(["192.0.2.1", "2001:db8::1", "192.0.2.2"])?
+    .ech("abc".to_bytes())
+    .path("/dns-query\{?dns}")
+    .need([4, 1])
+    .no_default_alpn()
+  assert_eq(s.protocols(), ["h2", "h3"])
+  assert_eq(s.port_number() ?? 0, 8443)
+  assert_eq(s.hints(), ["192.0.2.1", "192.0.2.2", "2001:db8::1"])
+  assert_eq(s.ech_config() ?? "".to_bytes(), "abc".to_bytes())
+  assert_eq(s.doh_path() ?? "", "/dns-query\{?dns}")
+  assert_eq(s.needed(), [1, 4])
+  // The same twice is there once.
+  assert_eq(s.port(1).port_number() ?? 0, 1)
+  assert_eq(s.port(1).params.len(), s.params.len())
+
+  let r = dns.Record("a.test.", dns.HTTPS(s), 60)
+  assert_eq(dns.record(r.text()), r)
+  var m = dns.query("a.test", dns.TypeHTTPS)
+  m.answers = [r]
+  assert_eq(dns.read(m.write()?), m)
+
+  let plain = dns.service(0, ".")
+  assert_eq(plain.protocols(), [])
+  assert(match plain.port_number() { some(_) -> false, none -> true })
+  assert(match plain.doh_path() { some(_) -> false, none -> true })
+  assert(match plain.with(3, "x".to_bytes()).port_number() { some(_) -> false, none -> true })
+  assert_eq(plain.with(1, spelling.hex("056832")?).protocols(), [])
+  assert(failure(plain.hint(["montreal"])) != "")
+}
+
+// ================================================================ what can't be written
+
+fn refused(m: dns.Message, why: String) {
+  let said = failure(m.write())
+  assert(said.contains(why), "{why}: {said}")
+}
+
+fn with(data: dns.Data) -> dns.Message {
+  dns.Message(answers: [dns.Record("a.test.", data)])
+}
+
+fn test_what_cannot_be_written() -> ! {
+  refused(dns.Message(id: 70000), "the id 70000 doesn't fit in two bytes")
+  refused(dns.Message(purpose: dns.OtherPurpose, purpose_number: 16), "16 isn't a purpose")
+  refused(dns.Message(code: dns.OtherCode, code_number: 16), "the code 16 needs EDNS")
+  refused(dns.Message(code: dns.BadVers), "the code 16 needs EDNS")
+  refused(dns.Message(edns: dns.Edns(size: 70000)), "70000 doesn't fit in two bytes")
+  refused(dns.Message(edns: dns.Edns(version: 300)), "300 doesn't fit in a byte")
+  refused(dns.Message(answers: [dns.Record("a..b", dns.A("1.2.3.4"))]), "isn't a name")
+  refused(dns.Message(answers: [dns.Record("a.", dns.A("1.2.3.4"), -1)]), "the time to live of a. is too large")
+  refused(with(dns.A("montreal")), "montreal")
+  refused(with(dns.A("2001:db8::1")), "isn't an IPv4 address")
+  refused(with(dns.AAAA("1.2.3.4")), "isn't an IPv6 address")
+  refused(with(dns.AAAA("fe80::1%en0")), "")
+  refused(with(dns.TXT([])), "a TXT record has at least one text")
+  refused(with(dns.TXT(["x".repeat(256).to_bytes()])), "a text has 256 bytes, and it can have 255")
+  refused(with(dns.MX(70000, "a.")), "70000 doesn't fit in two bytes")
+  refused(with(dns.TLSA(300, 0, 0, "x".to_bytes())), "300 doesn't fit in a byte")
+  refused(with(dns.SOA(dns.Soa(primary: "a.", mailbox: "b.", serial: 1 << 32))), "a number of the SOA record")
+  refused(with(dns.Fields(dns.TypeA, ["x"])), "")
+  refused(with(dns.Fields(dns.TypeOther, ["x"])), "have no fields")
+  refused(with(dns.Fields(dns.TypeRP, ["a."])), "")
+  refused(with(dns.Fields(dns.TypeRP, ["a.", "b.", "c."])), "")
+  let settings = dns.Service(1, ".", [dns.Param(3, "ab".to_bytes()), dns.Param(1, "ab".to_bytes())])
+  refused(with(dns.SVCB(settings)), "the settings of a service go in order")
+  refused(with(dns.Other(9999, "x".repeat(65536).to_bytes())), "at most 65535 fit")
+  refused(with(dns.Other(9999, "x".repeat(65535).to_bytes())), "and at most 65535 fit")
+  let sig = dns.Rrsig(1, 300, 1, 1, 1, 1, 1, "a.", "x".to_bytes())
+  refused(with(dns.RRSIG(sig)), "a number of the RRSIG record")
+
+  let one = dns.record("a. 1 IN A 1.2.3.4")
+  refused(dns.Message(answers: List.filled(65536, one)), "at most 65535 records")
+}
+
+// ================================================================ sizes
+
+fn test_answers_that_fit() -> ! {
+  var m = dns.query("a.test", dns.TypeTXT)?.reply(dns.NoError)
+  for i in 0..20 {
+    m.answers.push(dns.Record("a.test.", dns.txt("{i} {"x".repeat(90)}"), 60))
+  }
+  m.additional = [dns.record("b.test. 1 IN A 1.2.3.4")?]
+  assert_eq(m.fit(65535), m)
+  for size in [512, 700, 1232, 1999] {
+    let cut = m.fit(size)
+    assert(cut.truncated)
+    let bytes = cut.write()
+    assert(bytes.len() <= size and bytes.len() > size - 110, "{size} {bytes.len()}")
+    assert_eq(cut.additional.len(), 0)
+  }
+
+  // The signature stays, whatever goes.
+  let tsig = dns.Tsig(signed: 1, mac: "x".repeat(32).to_bytes(), original_id: 1, algorithm: "hmac-sha256.")
+  m.additional.push(dns.Record("k.", dns.TSIG(tsig), 0, dns.ClassANY))
+  let cut = m.fit(512)
+  assert_eq(cut.additional.len(), 1)
+  assert(cut.write()?.len() <= 512)
+}
+
+// ================================================================ what is read
+
+fn test_messages_that_are_refused() -> ! {
+  let q = dns.query("a.test", dns.TypeA)
+  var bytes = q.write()?.to_list()
+  bytes.push(0)
+  assert_eq(failure(dns.read_exact(bytes.to_bytes())), "1 bytes come after the last record")
+  assert_eq(dns.read(bytes.to_bytes()), q)
+  assert_eq(dns.read_exact(q.write()?), q)
+  assert(failure(dns.read("short".to_bytes())).contains("at least 12 bytes"))
+
+  // Two EDNS records: the one that is there, twice.
+  bytes = q.write()?.to_list()
+  for i in bytes.len() - 11..bytes.len() {
+    bytes.push(bytes[i])
+  }
+  bytes[11] = 2
+  assert_eq(failure(dns.read(bytes.to_bytes())), "there are two OPT records")
+
+  // A name of more than 255 bytes, made with a pointer.
+  var long: List[Byte] = [0, 1, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0]
+  for _ in 0..4 {
+    long.push(60)
+    long.append("x".repeat(60).to_bytes())
+  }
+  for b in [0, 0, 1, 0, 1] {
+    long.push(b)
+  }
+  long.push(60)
+  long.append("y".repeat(60).to_bytes())
+  for b in [192, 12, 0, 1, 0, 1] {
+    long.push(b)
+  }
+  assert(failure(dns.read(long.to_bytes())).contains("has more than 255 bytes"))
+}
+
+// A number from `from` to `to`, without `to`. With `binx test --seed 7` they are always
+// the same.
+fn number(from: Int, to: Int) -> Int {
+  from + crypto.random_bytes(4).uint32_be(0) % (to - from)
+}
+
+// Bytes at random, and good messages with changes: nothing but an answer or a failure,
+// and what was read can be written and read again.
+fn test_hostile_messages() -> ! {
+  let good = dns.data(dns.TypeSVCB, "1 a.test. alpn=h2 port=5")
+  var m = dns.query("www.a.test", dns.TypeA)
+  m.answers = [dns.Record("www.a.test.", good), dns.record("www.a.test. 1 IN NAPTR 1 2 \"a\" \"b\" \"\" c.a.test.")?]
+  let start = m.write()?.to_list()
+  var read = 0
+  for turn in 0..20_000 {
+    var bytes = start
+    for _ in 0..1 + number(0, 3) {
+      bytes[number(0, bytes.len())] = number(0, 256)
+    }
+    if turn % 4 == 0 {
+      bytes.truncate(number(0, bytes.len()))
+    }
+    match dns.read(bytes.to_bytes()) {
+      ok(one) -> {
+        read += 1
+        let _ = one.text()
+        let again = dns.read(one.write() catch e {
+          panic("{bytes.to_bytes().hex()}: {e.message}")
+        })
+        assert_eq(again, one)
+      }
+      err(_) -> {}
+    }
+  }
+  assert(read > 1000)
+}
+
+// A message full of pointers, which costs a naive reader the square of its size.
+fn test_a_message_of_pointers() -> ! {
+  var bytes: List[Byte] = [0, 1, 0x80, 0, 0, 0, 16, 0, 0, 0, 0, 0]
+  // The first name has 127 labels, and each record points to it.
+  for _ in 0..127 {
+    bytes.push(1)
+    bytes.push(97)
+  }
+  for b in [0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0] {
+    bytes.push(b)
+  }
+  for _ in 1..4096 {
+    for b in [192, 12, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0] {
+      bytes.push(b)
+    }
+  }
+  let before = time.now_ms()
+  let m = dns.read(bytes.to_bytes())
+  assert_eq(m.answers.len(), 4096)
+  assert_eq(m.write()?.len(), bytes.len())
+  assert(time.now_ms() - before < 2000)
+}
+
+// Names that all want the same place in the writer's table.
+fn test_names_with_the_same_labels() -> ! {
+  var m = dns.Message()
+  let letters = ["a", "b", "c", "d", "e", "f"]
+  for a in letters {
+    for b in letters {
+      for c in letters {
+        for d in letters {
+          m.answers.push(dns.Record("{a}.{b}.{c}.{d}.", dns.NS("{d}.{c}.{b}.{a}.")))
+        }
+      }
+    }
+  }
+  let before = time.now_ms()
+  assert_eq(dns.read(m.write()?), m)
+  assert(time.now_ms() - before < 2000)
+}

@@ -1,0 +1,5 @@
+; This is a key-signing key, keyid 62298, for keys.test.
+; Created: 20261228205555 (Mon Dec 28 20:55:55 2026)
+; Publish: 20261228205555 (Mon Dec 28 20:55:55 2026)
+; Activate: 20261228205555 (Mon Dec 28 20:55:55 2026)
+keys.test. IN DNSKEY 257 3 15 mJEKYwkwNUJ7+QDSUnV97pxrp89uQA6nyZE9EArh7g4=

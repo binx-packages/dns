@@ -1,0 +1,132 @@
+/*
+  The README's examples, with what it says they give.
+*/
+
+import dns
+import fs
+import http
+
+let KEY = "bW9udHJlYWwgYW5kIHF1ZWJlYyBjaXR5"
+
+fn failure[T](answer: T!) -> String {
+  match answer {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+fn local(keys: List[dns.Key]) -> dns.Server {
+  dns.Server(address: "127.0.0.1", port: -1, keys: keys)
+}
+
+fn montreal() -> dns.Zone! {
+  let text = fs.read("README.md")
+  let start = text.find("$ORIGIN cafe-montreal.example.") ?? 0
+  let rest = text.slice(start, text.len())
+  dns.read_zone(rest.slice(0, rest.find("```") ?? 0))
+}
+
+fn test_answers_and_records() -> ! {
+  let short = dns.Record("www.example.com", dns.A("192.0.2.10"), 300)
+  let line = dns.record("www.example.com. 300 IN A 192.0.2.10")
+  assert_eq(short.data, line.data)
+
+  let place = dns.data(dns.TypeLOC, "45 30 0 N 73 34 0 W 30m")
+  assert_eq(place.kind(), dns.TypeLOC)
+  assert_eq(dns.Kind.from("AAAA"), dns.TypeAAAA)
+  assert_eq(dns.Kind.all().len(), 97)
+  let service = dns.service(1, ".").port(8443).alpn(["h2"]).hint(["192.0.2.10"])
+  assert_eq(dns.HTTPS(service).text(), "1 . alpn=\"h2\" port=\"8443\" ipv4hint=\"192.0.2.10\"")
+  let edns = dns.Edns().with_subnet("203.0.113.0/24")?.with_reason(dns.Blocked, "not at work").with_padding(128)
+  assert_eq(edns.reasons()[0].why(), dns.Blocked)
+}
+
+fn test_names() -> ! {
+  assert_eq(dns.full_name("Example.com"), "Example.com.")
+  assert_eq(dns.labels("www.example.com."), ["www", "example", "com"])
+  assert_eq(dns.parent("www.example.com."), "example.com.")
+  assert(dns.same_name("a.example", "A.example."))
+  assert(dns.is_under("www.example.com", "example.com"))
+  assert_eq(dns.reverse_name("192.0.2.10"), "10.2.0.192.in-addr.arpa.")
+  assert_eq(dns.tlsa_name(443, "tcp", "example.com"), "_443._tcp.example.com.")
+}
+
+fn test_a_zone_and_a_server() -> ! {
+  let zone = montreal()
+  assert_eq(zone.records().len(), 7)
+  let serial = zone.change(
+    [dns.record("www.cafe-montreal.example. 3600 IN A 192.0.2.80")?],
+    [dns.record("www.cafe-montreal.example. 3600 IN A 192.0.2.90")?],
+  )
+  assert_eq(serial, 2026122802)
+
+  let key = dns.key("transfer.cafe-montreal.example", KEY, dns.HmacSha256)
+  var names = dns.authority([zone])
+  names.transfer_keys = [key.name]
+  names.update_keys = [key.name]
+  let running = dns.serve(local([key]), names.answer)
+
+  // Finding things.
+  let r = dns.resolver_of([dns.Client("127.0.0.1", running.port)])
+  assert_eq(r.addresses("shop.cafe-montreal.example"), ["192.0.2.90"])
+  assert_eq(r.mail_servers("cafe-montreal.example")[0].host, "mail.cafe-montreal.example.")
+  match r.find("nothing.cafe-montreal.example", dns.TypeA) {
+    err(NotFound) -> {}
+    _ -> assert(false)
+  }
+
+  // Copies, and changes from far.
+  let main = dns.Client("127.0.0.1", running.port, key: key)
+  let copy = dns.copy_of("cafe-montreal.example", main)
+  assert_eq(copy.refresh(main), false)
+  let update = dns.update("cafe-montreal.example")
+    .if_missing("terrasse.cafe-montreal.example")
+    .add(dns.record("terrasse.cafe-montreal.example. 300 IN A 192.0.2.82")?)
+  assert_eq(main.send(update.message()?)?.code, dns.NoError)
+  assert_eq(main.send(update.message()?)?.code, dns.YXDomain)
+  assert_eq(copy.refresh(main), true)
+  assert(copy.has("terrasse.cafe-montreal.example"))
+
+  // Without the key.
+  match dns.Client("127.0.0.1", running.port).transfer("cafe-montreal.example") {
+    err(Forbidden) -> {}
+    _ -> assert(false)
+  }
+
+  // A page of a web server.
+  let pages = http.routes()
+    .get('/dns-query', fn(r) => dns.answer_http(r, dns.Server(), names.answer))
+    .post('/dns-query', fn(r) => dns.answer_http(r, dns.Server(), names.answer))
+  assert_eq(pages.answer(http.incoming("GET", "/dns-query")).code, 400)
+
+  // A server that answers what it likes.
+  let upstream = dns.Client("127.0.0.1", running.port)
+  let filter = dns.serve(
+    local([]),
+    fn(r: dns.Request) -> dns.Message! {
+      let question = r.message.questions[0]
+      if dns.is_under(question.name, "ads.example") {
+        return r.message.reply(dns.NXDomain)
+      }
+      upstream.send(r.message)
+    },
+  )
+  let asked = dns.Client("127.0.0.1", filter.port)
+  assert_eq(asked.ask("x.ads.example", dns.TypeA)?.code, dns.NXDomain)
+  assert_eq(asked.ask("www.cafe-montreal.example", dns.TypeA)?.answers.len(), 1)
+  filter.stop()
+  running.stop()
+}
+
+fn test_signing() -> ! {
+  let zone = montreal()
+  let key = dns.new_key("cafe-montreal.example", dns.EcdsaP256, dns.SignsZone)
+  zone.sign([key], dns.SignOptions(days: 14))
+  let again = dns.read_key(key.record(3600).text(), key.private_text()?)
+  assert_eq(again.ds(dns.Sha256, 3600)?.text(), key.ds(dns.Sha256, 3600)?.text())
+}
+
+fn test_messages_of_failures() {
+  let e = failure(dns.read_zone("$TTL 60\n@ SOA a b 1 2 3 4 5\nwww A 2001:db8::1\n"))
+  assert_eq(e, "line 3: \"2001:db8::1\" isn't an IPv4 address")
+}

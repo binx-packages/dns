@@ -1,0 +1,485 @@
+/*
+  reading: a message's bytes as a `Message`. Nothing in them is trusted: every length
+  is looked at before what it counts, and a list grows only by what is there.
+*/
+
+import ip
+import messages.data.{Data, Dnskey, Ds, Naptr, Nsec3, Nsec3Param, Rrsig, Soa, Tsig}
+import messages.edns.{Edns, Option}
+import messages.kinds.{Class, Code, Kind, Purpose, kind_text}
+import messages.message.{Message, Question, Record}
+import messages.services.{Param, Service}
+import wire.{fields, names, spelling}
+
+// Where a part of the message was read to, and what it says.
+private type Part {
+  at: Int
+  record: Record
+}
+
+// ================================================================ the message
+
+/*
+  Invalid says what's wrong with one, and where. Bytes after the last record are
+  refused too: `strict: false` leaves them alone, as Go's library does.
+*/
+fn read(d: Bytes, strict: Bool) -> Message! {
+  if d.len() < 12 {
+    return Invalid("a message has at least 12 bytes, and this one has {d.len()}")
+  }
+  var m = header(d)
+  var at = 12
+
+  // Nearly every record has the name of the question, or of the record before it.
+  var name_at = -1
+  var name = ""
+  for i in 0..d.uint16_be(4) {
+    let end = name_end(d, at)
+    if end + 4 > d.len() {
+      return Invalid("question {i + 1} is cut short")
+    }
+    name = names.text_of(d, at)
+    name_at = at
+    m.questions.push(question(name, d.uint16_be(end), d.uint16_be(end + 2)))
+    at = end + 4
+  }
+
+  for section in 0..3 {
+    for i in 0..d.uint16_be(6 + section * 2) {
+      if at + 1 < d.len() and d.byte(at) == 192 | name_at >> 8 and d.byte(at + 1) == name_at & 255 {
+        at += 2
+      } else {
+        let end = name_end(d, at)
+        name = names.text_of(d, at)
+        let first = d.byte(at)
+        name_at = first >= 192 ? (first & 63) << 8 | d.byte(at + 1) : at
+        at = end
+      }
+      if at + 10 > d.len() {
+        return Invalid("record {i + 1} of the {section_name(section)} is cut short")
+      }
+      let number = d.uint16_be(at)
+      let end = at + 10 + d.uint16_be(at + 8)
+      if end > d.len() {
+        return Invalid("record {i + 1} of the {section_name(section)} is cut short")
+      }
+      if number == 41 {
+        if section != 2 or name != "." {
+          return Invalid("an OPT record stands where it can't")
+        }
+        match m.edns {
+          some(_) -> return Invalid("there are two OPT records")
+          none -> {}
+        }
+        m.edns = read_edns(d, at, end)
+        m = with_high_code(m, d.byte(at + 4))
+        at = end
+        continue
+      }
+      let class = Class.of(d.uint16_be(at + 2))
+      let record = Record(
+        name,
+        data(d, number, at + 10, end)?,
+        d.uint32_be(at + 4),
+        class,
+        class == kinds.ClassOther ? d.uint16_be(at + 2) : 0,
+      )
+      match section {
+        0 -> m.answers.push(record)
+        1 -> m.authority.push(record)
+        _ -> m.additional.push(record)
+      }
+      at = end
+    }
+  }
+  if strict and at < d.len() {
+    return Invalid("{d.len() - at} bytes come after the last record")
+  }
+  m
+}
+
+private fn header(d: Bytes) -> Message {
+  let flags = d.uint16_be(2)
+  let purpose = flags >> 11 & 15
+  let code = flags & 15
+  let known = Purpose.of(purpose)
+  Message(
+    id: d.uint16_be(0),
+    response: flags & 0x8000 != 0,
+    purpose: known,
+    authoritative: flags & 0x400 != 0,
+    truncated: flags & 0x200 != 0,
+    recursion_desired: flags & 0x100 != 0,
+    recursion_available: flags & 0x80 != 0,
+    reserved: flags & 0x40 != 0,
+    authentic: flags & 0x20 != 0,
+    checking_disabled: flags & 0x10 != 0,
+    code: Code.of(code),
+    code_number: Code.of(code) == kinds.OtherCode ? code : 0,
+    purpose_number: known == kinds.OtherPurpose ? purpose : 0,
+  )
+}
+
+private fn with_high_code(message: Message, high: Int) -> Message {
+  var m = message
+  if high > 0 {
+    let code = high << 4 | m.code_value() & 15
+    m.code = Code.of(code)
+    m.code_number = m.code == kinds.OtherCode ? code : 0
+  }
+  m
+}
+
+// The numbers say something only where there's no name.
+private fn question(name: String, kind: Int, class: Int) -> Question {
+  let k = Kind.of(kind)
+  let c = Class.of(class)
+  Question(name, k, c, k == kinds.TypeOther ? kind : 0, c == kinds.ClassOther ? class : 0)
+}
+
+private fn section_name(section: Int) -> String {
+  match section {
+    0 -> "answers"
+    1 -> "authority"
+    _ -> "additional records"
+  }
+}
+
+// The place after the name at `at`.
+@inline
+private fn name_end(d: Bytes, at: Int) -> Int! {
+  let end = names.end_of(d, at)
+  if end < 0 {
+    bad_name(end, at)?
+  }
+  end
+}
+
+@cold
+private fn bad_name(why: Int, at: Int) -> ! {
+  let text = match why {
+    -1 -> "is cut short"
+    -2 -> "has more than {names.LONGEST} bytes"
+    -3 -> "has a label of an unknown sort"
+    _ -> "has a pointer that doesn't lead back"
+  }
+  Invalid("the name at byte {at} {text}")
+}
+
+// ================================================================ EDNS
+
+private fn read_edns(d: Bytes, from: Int, end: Int) -> Edns! {
+  let flags = d.uint16_be(from + 6)
+  var e = Edns(
+    size: d.uint16_be(from + 2),
+    dnssec: flags & 0x8000 != 0,
+    version: d.byte(from + 5),
+    flags: flags & 0x7fff,
+  )
+  var at = from + 10
+  while at < end {
+    if at + 4 > end or at + 4 + d.uint16_be(at + 2) > end {
+      return Invalid("an EDNS option is cut short")
+    }
+    let next = at + 4 + d.uint16_be(at + 2)
+    e.options.push(Option(d.uint16_be(at), d.slice(at + 4, next)))
+    at = next
+  }
+  e
+}
+
+// ================================================================ a record's data
+
+// The data of a record of kind `number`, from `at` to `end`.
+fn data(d: Bytes, number: Int, at: Int, end: Int) -> Data! {
+  if at == end {
+    return data.Empty(number)
+  }
+  match number {
+    1 -> {
+      room(number, at + 4 == end)
+      data.A(v4(d, at))
+    }
+    28 -> {
+      room(number, at + 16 == end)
+      data.AAAA(ip.from_bytes(d.slice(at, end))?.text())
+    }
+    2 -> data.NS(whole_name(d, number, at, end))
+    5 -> data.CNAME(whole_name(d, number, at, end))
+    39 -> data.DNAME(whole_name(d, number, at, end))
+    12 -> data.PTR(whole_name(d, number, at, end))
+    15 -> {
+      room(number, at + 3 <= end)
+      data.MX(d.uint16_be(at), whole_name(d, number, at + 2, end))
+    }
+    16 -> texts(d, at, end)
+    6 -> soa(d, at, end)
+    33 -> {
+      room(number, at + 7 <= end)
+      let host = whole_name(d, number, at + 6, end)
+      data.SRV(d.uint16_be(at), d.uint16_be(at + 2), d.uint16_be(at + 4), host)
+    }
+    64 -> data.SVCB(service(d, number, at, end))
+    65 -> data.HTTPS(service(d, number, at, end))
+    _ -> rare(d, number, at, end)
+  }
+}
+
+// Fails when the data of a record isn't as long as it must be.
+@inline
+private fn room(number: Int, right: Bool) -> ! {
+  if not right {
+    no_room(number)?
+  }
+}
+
+@cold
+private fn no_room(number: Int) -> ! {
+  Invalid("the data of a {kind_text(number)} record has the wrong length")
+}
+
+fn v4(d: Bytes, at: Int) -> String {
+  let digits = v4_digits(d, at)
+  digits.to_bytes().to_string() ?? ""
+}
+
+private fn v4_digits(d: Bytes, at: Int) -> List[Byte] {
+  var size = 7
+  for i in at..at + 4 {
+    let b = d.byte(i)
+    size += b > 99 ? 2 : (b > 9 ? 1 : 0)
+  }
+  var out: List[Byte] = List.filled(size, 46)
+  var to = 0
+  for i in at..at + 4 {
+    let b = d.byte(i)
+    if b > 99 {
+      out[to] = 48 + b / 100
+      to += 1
+    }
+    if b > 9 {
+      out[to] = 48 + b / 10 % 10
+      to += 1
+    }
+    out[to] = 48 + b % 10
+    to += 2
+  }
+  out
+}
+
+// A name that takes the rest of the data.
+private fn whole_name(d: Bytes, number: Int, at: Int, end: Int) -> String! {
+  let after = name_end(d, at)
+  room(number, after == end)
+  names.text_of(d, at)
+}
+
+private fn texts(d: Bytes, from: Int, end: Int) -> Data! {
+  var parts: List[Bytes] = []
+  var at = from
+  while at < end {
+    let next = at + 1 + d.byte(at)
+    room(16, next <= end)
+    parts.push(d.slice(at + 1, next))
+    at = next
+  }
+  data.TXT(parts)
+}
+
+private fn soa(d: Bytes, at: Int, end: Int) -> Data! {
+  let second = name_end(d, at)
+  let after = name_end(d, second)
+  room(6, after + 20 == end)
+  data.SOA(
+    Soa(
+      names.text_of(d, at),
+      names.text_of(d, second),
+      d.uint32_be(after),
+      d.uint32_be(after + 4),
+      d.uint32_be(after + 8),
+      d.uint32_be(after + 12),
+      d.uint32_be(after + 16),
+    ),
+  )
+}
+
+private fn service(d: Bytes, number: Int, at: Int, end: Int) -> Service! {
+  room(number, at + 3 <= end)
+  let after = name_end(d, at + 2)
+  room(number, after <= end)
+  var s = Service(d.uint16_be(at), names.text_of(d, at + 2))
+  var next = after
+  var last = -1
+  while next < end {
+    room(number, next + 4 <= end)
+    let key = d.uint16_be(next)
+    let stop = next + 4 + d.uint16_be(next + 2)
+    room(number, stop <= end)
+    if key <= last {
+      return Invalid("the settings of a {kind_text(number)} record aren't in order")
+    }
+    last = key
+    s.params.push(Param(key, d.slice(next + 4, stop)))
+    next = stop
+  }
+  s
+}
+
+@noinline
+private fn rare(d: Bytes, number: Int, at: Int, end: Int) -> Data! {
+  match number {
+    43 -> data.DS(ds(d, number, at, end))
+    59 -> data.CDS(ds(d, number, at, end))
+    48 -> data.DNSKEY(dnskey(d, number, at, end))
+    60 -> data.CDNSKEY(dnskey(d, number, at, end))
+    46 -> rrsig(d, at, end)
+    47 -> {
+      let after = name_end(d, at)
+      room(number, after <= end)
+      data.NSEC(names.text_of(d, at), spelling.kinds(d, number, after, end))
+    }
+    50 -> nsec3(d, at, end)
+    51 -> {
+      room(number, at + 5 <= end and at + 5 + d.byte(at + 4) == end)
+      data.NSEC3PARAM(Nsec3Param(d.byte(at), d.byte(at + 1), d.uint16_be(at + 2), d.slice(at + 5, end)))
+    }
+    52, 53 -> {
+      room(number, at + 3 <= end)
+      let rest = d.slice(at + 3, end)
+      if number == 52 {
+        return data.TLSA(d.byte(at), d.byte(at + 1), d.byte(at + 2), rest)
+      }
+      data.SMIMEA(d.byte(at), d.byte(at + 1), d.byte(at + 2), rest)
+    }
+    44 -> {
+      room(number, at + 2 <= end)
+      data.SSHFP(d.byte(at), d.byte(at + 1), d.slice(at + 2, end))
+    }
+    257 -> {
+      room(number, at + 2 <= end and at + 2 + d.byte(at + 1) <= end)
+      let from = at + 2 + d.byte(at + 1)
+      match both(d.slice(at + 2, from), d.slice(from, end)) {
+        some(t) -> data.CAA(d.byte(at), t[0], t[1])
+        none -> data.Other(number, d.slice(at, end))
+      }
+    }
+    256 -> {
+      room(number, at + 4 <= end)
+      match d.slice(at + 4, end).to_string() {
+        some(target) -> data.URI(d.uint16_be(at), d.uint16_be(at + 2), target)
+        none -> data.Other(number, d.slice(at, end))
+      }
+    }
+    35 -> naptr(d, at, end)
+    250 -> tsig(d, at, end)
+    _ -> {
+      let layout = fields.layout_of(number)
+      if layout == "" {
+        return data.Other(number, d.slice(at, end))
+      }
+      let texts = fields.read(d, number, layout, at, end) catch e {
+        // A gateway or a network of a sort that nobody knew stays as bytes.
+        if "LPIM".contains(layout) {
+          return data.Other(number, d.slice(at, end))
+        }
+        return e
+      }
+      data.Fields(Kind.of(number), texts)
+    }
+  }
+}
+
+private fn both(a: Bytes, b: Bytes) -> List[String]? {
+  match a.to_string() {
+    some(x) -> match b.to_string() {
+      some(y) -> [x, y]
+      none -> none
+    }
+    none -> none
+  }
+}
+
+private fn ds(d: Bytes, number: Int, at: Int, end: Int) -> Ds! {
+  room(number, at + 4 <= end)
+  Ds(d.uint16_be(at), d.byte(at + 2), d.byte(at + 3), d.slice(at + 4, end))
+}
+
+private fn dnskey(d: Bytes, number: Int, at: Int, end: Int) -> Dnskey! {
+  room(number, at + 4 <= end)
+  Dnskey(d.uint16_be(at), d.byte(at + 2), d.byte(at + 3), d.slice(at + 4, end))
+}
+
+private fn rrsig(d: Bytes, at: Int, end: Int) -> Data! {
+  room(46, at + 19 <= end)
+  let after = name_end(d, at + 18)
+  room(46, after <= end)
+  data.RRSIG(
+    Rrsig(
+      covers: d.uint16_be(at),
+      algorithm: d.byte(at + 2),
+      labels: d.byte(at + 3),
+      original_ttl: d.uint32_be(at + 4),
+      expires: d.uint32_be(at + 8),
+      starts: d.uint32_be(at + 12),
+      tag: d.uint16_be(at + 16),
+      signer: names.text_of(d, at + 18),
+      signature: d.slice(after, end),
+    ),
+  )
+}
+
+private fn nsec3(d: Bytes, at: Int, end: Int) -> Data! {
+  room(50, at + 6 <= end)
+  let hash_at = at + 5 + d.byte(at + 4)
+  room(50, hash_at < end and hash_at + 1 + d.byte(hash_at) <= end)
+  let after = hash_at + 1 + d.byte(hash_at)
+  data.NSEC3(
+    Nsec3(
+      hash: d.byte(at),
+      flags: d.byte(at + 1),
+      iterations: d.uint16_be(at + 2),
+      salt: d.slice(at + 5, hash_at),
+      next: d.slice(hash_at + 1, after),
+      kinds: spelling.kinds(d, 50, after, end),
+    ),
+  )
+}
+
+private fn naptr(d: Bytes, from: Int, end: Int) -> Data! {
+  room(35, from + 8 <= end)
+  var said: List[String] = []
+  var at = from + 4
+  for i in 0..3 {
+    room(35, at < end and at + 1 + d.byte(at) <= end)
+    match d.slice(at + 1, at + 1 + d.byte(at)).to_string() {
+      some(t) -> said.push(t)
+      none -> {}
+    }
+    at += 1 + d.byte(at)
+  }
+  let after = name_end(d, at)
+  room(35, after == end)
+  if said.len() < 3 {
+    return data.Other(35, d.slice(from, end))
+  }
+  let to = names.text_of(d, at)
+  data.NAPTR(Naptr(d.uint16_be(from), d.uint16_be(from + 2), said[0], said[1], said[2], to))
+}
+
+private fn tsig(d: Bytes, from: Int, end: Int) -> Data! {
+  let at = name_end(d, from)
+  room(250, at + 10 <= end)
+  let mac_end = at + 10 + d.uint16_be(at + 8)
+  room(250, mac_end + 6 <= end and mac_end + 6 + d.uint16_be(mac_end + 4) == end)
+  data.TSIG(
+    Tsig(
+      algorithm: names.text_of(d, from),
+      signed: d.uint16_be(at) << 32 | d.uint32_be(at + 2),
+      fudge: d.uint16_be(at + 6),
+      mac: d.slice(at + 10, mac_end),
+      original_id: d.uint16_be(mac_end),
+      error: d.uint16_be(mac_end + 2),
+      other: d.slice(mac_end + 6, end),
+    ),
+  )
+}

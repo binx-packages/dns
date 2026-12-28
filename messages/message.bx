@@ -1,0 +1,101 @@
+/*
+  message: a question, a record, and the whole message that they travel in.
+*/
+
+import messages.data.{Data}
+import messages.edns.{Edns}
+import messages.sending
+import messages.kinds.{Class, Code, Kind, Purpose, class_text, kind_text}
+
+type Question {
+  // Ends with a dot: "example.com.".
+  name: String
+  kind: Kind
+  class: Class = kinds.ClassIN
+  // The numbers, for a kind or a class without a name (TypeOther, ClassOther).
+  number: Int = 0
+  class_number: Int = 0
+
+  // The kind's number: 15 for MX.
+  fn kind_number(self) -> Int {
+    self.kind == kinds.TypeOther ? self.number : self.kind.number()
+  }
+
+  fn class_value(self) -> Int {
+    self.class == kinds.ClassOther ? self.class_number : self.class.number()
+  }
+
+  // "example.com. IN MX".
+  fn text(self) -> String {
+    "{self.name} {class_text(self.class_value())} {kind_text(self.kind_number())}"
+  }
+}
+
+type Record {
+  // Ends with a dot: "www.example.com.".
+  name: String
+  data: Data
+  // How many seconds it may be remembered.
+  ttl: Int = 3600
+  class: Class = kinds.ClassIN
+  class_number: Int = 0
+
+  // "MX".
+  fn kind(self) -> Kind {
+    self.data.kind()
+  }
+
+  fn class_value(self) -> Int {
+    self.class == kinds.ClassOther ? self.class_number : self.class.number()
+  }
+}
+
+type Message {
+  id: Int = 0
+  // An answer, not a question.
+  response: Bool = false
+  purpose: Purpose = kinds.Query
+  // From a server that has the zone, not from somebody's memory.
+  authoritative: Bool = false
+  // It didn't fit: ask again over TCP.
+  truncated: Bool = false
+  // Ask others, if you don't know.
+  recursion_desired: Bool = false
+  recursion_available: Bool = false
+  // The server checked the signatures.
+  authentic: Bool = false
+  // Don't check them for me.
+  checking_disabled: Bool = false
+  // A bit that must be 0.
+  reserved: Bool = false
+  code: Code = kinds.NoError
+  // The numbers, for a code or a purpose without a name (OtherCode, OtherPurpose).
+  code_number: Int = 0
+  purpose_number: Int = 0
+  questions: List[Question] = []
+  answers: List[Record] = []
+  // Who knows more, or the SOA record of "there's none".
+  authority: List[Record] = []
+  additional: List[Record] = []
+  // What both sides can do beyond the first DNS of 1987.
+  edns: Edns? = none
+
+  fn code_value(self) -> Int {
+    self.code == kinds.OtherCode ? self.code_number : self.code.number()
+  }
+
+  fn purpose_value(self) -> Int {
+    self.purpose == kinds.OtherPurpose ? self.purpose_number : self.purpose.number()
+  }
+
+  // The records of the answer of one kind: `m.of("MX")`.
+  fn of(self, kind: Kind) -> List[Record] {
+    var out: List[Record] = []
+    for r in self.answers {
+      if r.kind() == kind {
+        out.push(r)
+      }
+    }
+    out
+  }
+}

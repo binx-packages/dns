@@ -1,0 +1,148 @@
+/*
+  domains: questions about names: their labels, what is below what, and the names that
+  addresses, services and mailboxes have.
+
+  The names are texts, as everywhere in this package: "www.example.com.". Capitals
+  don't count, and a last dot that is missing is added.
+*/
+
+import crypto
+import ip
+import wire.names
+
+// The name with its last dot, always written the same way. Invalid when it isn't one.
+fn full(text: String) -> String! {
+  names.tidy(names.absolute(text, "."))
+}
+
+fn is_name(text: String) -> Bool {
+  match full(text) {
+    ok(_) -> true
+    err(_) -> false
+  }
+}
+
+// labels("www.example.com.") is ["www", "example", "com"]; the root has none.
+fn labels(name: String) -> List[String] {
+  var out: List[String] = []
+  var from = 0
+  var at = 0
+  while at < name.len() {
+    let b = name.byte(at)
+    if b == 92 {
+      at += 2
+      continue
+    }
+    if b == 46 {
+      if at > from {
+        out.push(name.slice(from, at))
+      }
+      from = at + 1
+    }
+    at += 1
+  }
+  if from < name.len() {
+    out.push(name.slice(from, name.len()))
+  }
+  out
+}
+
+// How many labels: 3 for "www.example.com.".
+fn count(name: String) -> Int {
+  labels(name).len()
+}
+
+// What the name is below: "example.com." for "www.example.com.", and "." for "com.".
+fn parent(name: String) -> String {
+  let at = after_label(name, 0)
+  at >= name.len() ? "." : name.slice(at, name.len())
+}
+
+// Where the label at `from` ends, after its dot.
+private fn after_label(name: String, from: Int) -> Int {
+  var at = from
+  while at < name.len() {
+    let b = name.byte(at)
+    if b == 46 {
+      return at + 1
+    }
+    at += b == 92 ? 2 : 1
+  }
+  name.len()
+}
+
+// Whether two names are the same one: "Example.COM" and "example.com." are.
+fn same(a: String, b: String) -> Bool {
+  a == b or whole(a) == whole(b)
+}
+
+private fn whole(name: String) -> String {
+  names.absolute(name, ".").lower()
+}
+
+// Whether `name` is `zone` or below it: "www.example.com." is in "example.com.", and
+// "notexample.com." isn't.
+fn is_under(name: String, zone: String) -> Bool {
+  let n = whole(name)
+  let z = whole(zone)
+  if z == "." or n == z {
+    return true
+  }
+  var at = 0
+  while n.len() - at > z.len() {
+    at = after_label(n, at)
+  }
+  n.slice(at, n.len()) == z
+}
+
+// How many labels two names have in common at their end.
+fn common(a: String, b: String) -> Int {
+  let x = labels(whole(a))
+  let y = labels(whole(b))
+  var n = 0
+  while n < x.len() and n < y.len() and x[x.len() - 1 - n] == y[y.len() - 1 - n] {
+    n += 1
+  }
+  n
+}
+
+// The order of names in a zone: -1 when `a` comes first, 0 when they are the same, 1
+// otherwise. The last labels count first. A name that isn't one is Invalid.
+fn compare(a: String, b: String) -> Int! {
+  names.order(names.wire_of(names.absolute(a, ".")), names.wire_of(names.absolute(b, ".")))
+}
+
+// ================================================================ names of other things
+
+// reverse_name("192.0.2.1") is "1.2.0.192.in-addr.arpa.": where its PTR record is.
+fn reverse_name(address: String) -> String! {
+  names.absolute(ip.address(address).reverse_name(), ".")
+}
+
+// tlsa_name(443, "tcp", "example.com") is "_443._tcp.example.com.": where the TLSA
+// records of a service are.
+fn tlsa_name(port: Int, protocol: String, name: String) -> String! {
+  if port < 1 or port > 65535 {
+    return Invalid("{port} isn't a port")
+  }
+  full("_{port}._{protocol}.{name}")
+}
+
+// Where the SMIMEA records of a mail address are (RFC 8162).
+fn smimea_name(mail: String) -> String! {
+  mailbox_name(mail, "_smimecert")
+}
+
+// Where the OPENPGPKEY records of a mail address are (RFC 7929).
+fn openpgp_name(mail: String) -> String! {
+  mailbox_name(mail, "_openpgpkey")
+}
+
+private fn mailbox_name(mail: String, label: String) -> String! {
+  let parts = mail.split("@")
+  if parts.len() != 2 or parts[0] == "" {
+    return Invalid("\"{mail}\" isn't a mail address")
+  }
+  let print = crypto.sha256(parts[0].to_bytes()).slice(0, 28).hex()
+  full("{print}.{label}.{parts[1]}")
+}

@@ -1,0 +1,156 @@
+/*
+  showing: records and messages as text, the way zone files and `dig` write them.
+*/
+
+import messages.data.{Data}
+import messages.kinds.{class_text, kind_text}
+import messages.message.{Message, Question, Record}
+import wire.{fields, reading, spelling, writing}
+
+// "example.com.	3600	IN	MX	10 mail.example.com."
+fn record_text(r: Record) -> String {
+  // A line of a zone file that starts with a $ is an order, as $TTL.
+  let mark = r.name.starts_with("$") ? "\\" : ""
+  "{mark}{r.name}\t{r.ttl}\t{class_text(r.class_value())}\t{kind_text(r.data.number())}\t{data_text(r.data)}"
+}
+
+/*
+  The data alone: "10 mail.example.com.". Of a kind without a text it is the bytes, as
+  every DNS program reads them (RFC 3597): "\# 4 0a000001".
+*/
+fn data_text(data: Data) -> String {
+  match data {
+    A(address) -> address
+    AAAA(address) -> address
+    NS(host) -> host
+    CNAME(target) -> target
+    PTR(host) -> host
+    MX(preference, host) -> "{preference} {host}"
+    TXT(parts) -> quoted(parts)
+    Empty(_) -> "\\# 0"
+    Other(_, bytes) -> raw(bytes)
+    Fields(kind, texts) -> joined(fields.layout_of(kind.number()), texts)
+    // A value that can't be written is shown as what is wrong with it.
+    _ -> laid_out(data) catch e { "; {e.message}" }
+  }
+}
+
+private fn quoted(parts: List[Bytes]) -> String {
+  var out: List[String] = []
+  for p in parts {
+    out.push("\"{spelling.escape(p)}\"")
+  }
+  out.join(" ")
+}
+
+private fn raw(bytes: Bytes) -> String {
+  bytes.len() == 0 ? "\\# 0" : "\\# {bytes.len()} {bytes.hex()}"
+}
+
+// Through the bytes, which every kind has.
+private fn laid_out(data: Data) -> String! {
+  let bytes = writing.data_bytes(data)
+  let layout = fields.layout_of(data.number())
+  if layout == "" {
+    return raw(bytes)
+  }
+  joined(layout, fields.read(bytes, data.number(), layout, 0, bytes.len())?)
+}
+
+// The texts with quotes around those that are texts, not names or numbers.
+private fn joined(layout: String, texts: List[String]) -> String {
+  var out: List[String] = []
+  for i in 0..texts.len() {
+    let letter = layout.byte(i < layout.len() ? i : layout.len() - 1)
+    // A word (w) stands alone, unless it has something in it that would end it.
+    let quote = letter == 115 or letter == 83 or letter == 111 or letter == 119 and not is_word(texts[i])
+    out.push(quote ? "\"{texts[i]}\"" : texts[i])
+  }
+  out.join(" ")
+}
+
+private fn is_word(text: String) -> Bool {
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    // A space, and " $ ( ) ;
+    if b == 32 or b == 34 or b == 36 or b == 40 or b == 41 or b == 59 {
+      return false
+    }
+  }
+  text != ""
+}
+
+// ================================================================ messages
+
+fn question_text(q: Question) -> String {
+  "{q.name}\t{class_text(q.class_value())}\t{kind_text(q.kind_number())}"
+}
+
+fn message_text(m: Message) -> String {
+  var flags: List[String] = []
+  for f in [
+    m.response ? "qr" : "",
+    m.authoritative ? "aa" : "",
+    m.truncated ? "tc" : "",
+    m.recursion_desired ? "rd" : "",
+    m.recursion_available ? "ra" : "",
+    m.reserved ? "z" : "",
+    m.authentic ? "ad" : "",
+    m.checking_disabled ? "cd" : "",
+  ] {
+    if f != "" {
+      flags.push(f)
+    }
+  }
+  let code = m.code_value()
+  let purpose = m.purpose_value()
+  var out = [
+    ";; opcode: {m.purpose.text() == "OTHER" ? "OPCODE{purpose}" : m.purpose.text()}, status: {m.code.text() == "OTHER" ? "RCODE{code}" : m.code.text()}, id: {m.id}",
+    ";; flags: {flags.join(" ")}; questions: {m.questions.len()}, answers: {m.answers.len()}, authority: {m.authority.len()}, additional: {m.additional.len()}",
+  ]
+  match m.edns {
+    some(e) -> {
+      out.push(";; EDNS: version {e.version}, flags:{e.dnssec ? " do" : ""}, udp: {e.size}")
+      for o in e.options {
+        out.push(";; option {o.number}: {o.data.hex()}")
+      }
+    }
+    none -> {}
+  }
+  if m.questions.len() > 0 {
+    out.push("\n;; QUESTIONS")
+  }
+  for q in m.questions {
+    out.push(";{question_text(q)}")
+  }
+  let titles = ["ANSWERS", "AUTHORITY", "ADDITIONAL"]
+  let parts = [m.answers, m.authority, m.additional]
+  for i in 0..3 {
+    if parts[i].len() > 0 {
+      out.push("\n;; {titles[i]}")
+    }
+    for r in parts[i] {
+      out.push(record_text(r))
+    }
+  }
+  "{out.join("\n")}\n"
+}
+
+// ================================================================ from text
+
+// The data of a kind from its texts, those that the zone file had without quotes.
+fn data_of(number: Int, texts: List[String], origin: String) -> Data! {
+  if texts.len() > 1 and texts[0] == "\\#" {
+    let bytes = spelling.hex(texts.slice(2, texts.len()).join(""))
+    if "{bytes.len()}" != texts[1] {
+      return Invalid("{bytes.len()} bytes follow, and the record says {texts[1]}")
+    }
+    return reading.data(bytes, number, 0, bytes.len())
+  }
+  let layout = fields.layout_of(number)
+  if layout == "" {
+    return Invalid("the data of a {kind_text(number)} record is written \\# 4 0a000001: how many bytes, and the bytes in hex")
+  }
+  let bytes = fields.write(texts, number, layout, origin)
+  reading.data(bytes, number, 0, bytes.len())
+}

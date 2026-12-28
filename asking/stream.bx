@@ -1,0 +1,98 @@
+/*
+  stream: messages over a connection, TCP or TLS: each has its length before it, in two
+  bytes (RFC 1035, 4.2.2).
+*/
+
+import net
+import time
+import tls
+
+enum Line {
+  Plain(conn: net.Conn)
+  Secure(conn: tls.Conn)
+
+  // What came, until the moment `ends` of `time.now_ms()`; `none` when the other side
+  // has closed.
+  fn read(self, ends: Int) -> Bytes?! {
+    let left = ends - time.now_ms()
+    if left <= 0 {
+      return Unavailable("no answer came in time")
+    }
+    match self {
+      Plain(c) -> c.read_bytes_within(left)
+      Secure(c) -> c.read_bytes_within(left)
+    }
+  }
+
+  // Sends a message.
+  fn send(self, message: Bytes, ends: Int) -> ! {
+    var out: List[Byte] = [message.len() >> 8, message.len() & 255]
+    out.append(message)
+    let left = ends - time.now_ms()
+    let sent = match self {
+      Plain(c) -> c.write_bytes_within(out.to_bytes(), left < 1 ? 1 : left)?
+      Secure(c) -> c.write_bytes_within(out.to_bytes(), left < 1 ? 1 : left)?
+    }
+    if not sent {
+      return Unavailable("the other side closed the connection")
+    }
+  }
+
+  fn close(self) {
+    match self {
+      Plain(c) -> c.close()
+      Secure(c) -> c.close()
+    }
+  }
+}
+
+// What came and wasn't used yet, and the last message.
+type Incoming {
+  line: Line
+  rest: Bytes = "".to_bytes()
+  // `none` when the other side closed after its last message.
+  message: Bytes? = none
+
+  // The next message.
+  fn next(self, ends: Int) -> Incoming! {
+    var came: List[Byte] = []
+    var rest = self.rest
+    var size = -1
+    while true {
+      let have = came.len() + rest.len()
+      if size < 0 and have >= 2 and came.len() == 0 {
+        size = rest.uint16_be(0) + 2
+      }
+      if size > 0 and have >= size {
+        if came.len() == 0 {
+          return Incoming(self.line, rest.slice(size, rest.len()), rest.slice(2, size))
+        }
+        came.append(rest)
+        let all = came.to_bytes()
+        return Incoming(self.line, all.slice(size, all.len()), all.slice(2, size))
+      }
+      if size > 0 or have == 0 {
+        came.append(rest)
+        rest = "".to_bytes()
+      }
+      match self.line.read(ends)? {
+        some(more) -> {
+          if size < 0 and rest.len() > 0 {
+            // One byte of the length came alone.
+            var both: List[Byte] = rest.to_list()
+            both.append(more)
+            rest = both.to_bytes()
+          } else {
+            rest = more
+          }
+        }
+        none -> {
+          if have == 0 {
+            return Incoming(self.line, rest, none)
+          }
+          return Unavailable("the other side closed the connection in the middle of a message")
+        }
+      }
+    }
+  }
+}

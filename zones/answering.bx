@@ -1,0 +1,382 @@
+/*
+  answering: what a zone answers to a question (RFC 1034, 4.3.2): records, a name that
+  leads to another, the servers of a part that others look after, names made from `*`,
+  "there's nothing", and in a signed zone the signatures and the proofs of that. A part
+  of `Zone`.
+*/
+
+import messages.data.{Soa}
+import messages.domains
+import messages.kinds
+import messages.message.{Message, Record}
+import signing.hashing
+import zones.zone.{Zone, of_kind}
+
+// How many CNAMEs one answer follows inside the zone.
+let MAX_ALIASES = 16
+
+extend Zone {
+  /*
+    The answer to a question: Refused when the name isn't in this zone, NXDomain when
+    there's no such name, NoError without answers when it has no such record. With the
+    addresses of the hosts that it names, and with signatures when the zone has them and
+    the question asks for them.
+  */
+  fn answer(self, question: Message) -> Message {
+    if question.purpose != kinds.Query {
+      return question.reply(kinds.NotImp)
+    }
+    if question.questions.len() != 1 {
+      return question.reply(kinds.FormErr)
+    }
+    let q = question.questions[0]
+    if not domains.is_under(q.name, self.origin) or q.class_value() != 1 and q.class_value() != 255 {
+      return question.reply(kinds.Refused)
+    }
+    let signed = match question.edns {
+      some(e) -> e.dnssec
+      none -> false
+    }
+    var a = Answering(self, question.reply(kinds.NoError), signed)
+    a.out.authoritative = true
+    a.follow(q.name, q.kind_number())
+    a.help()
+    a.out
+  }
+
+  // The zone or the part of it that others look after, above `name`: the first NS
+  // records on the way down from the zone's own name. "" when there's none.
+  fn cut(self, name: String, number: Int) -> String {
+    let inside = domains.count(name) - domains.count(self.origin)
+    if inside < 1 {
+      return ""
+    }
+    var ways: List[String] = []
+    var at = name
+    for _ in 0..inside {
+      ways.push(at)
+      at = domains.parent(at)
+    }
+    ways.reverse()
+    for way in ways {
+      let records = self.at(way)
+      if of_kind(records, 2).len() == 0 {
+        continue
+      }
+      // The DS record of a part and what proves it are in the zone above it.
+      let is_mine = number == 43 or number == 47 and of_kind(records, 47).len() > 0
+      if way != name or not is_mine {
+        return way
+      }
+    }
+    ""
+  }
+}
+
+extend Zone {
+  // The DNAME record of a name above `name`, in this zone.
+  fn renaming(self, name: String) -> Record? {
+    var above = name
+    for _ in 0..domains.count(name) - domains.count(self.origin) {
+      above = domains.parent(above)
+      match of_kind(self.at(above), 39).first() {
+        some(r) -> return r
+        none -> {}
+      }
+    }
+    none
+  }
+}
+
+private type Answering {
+  zone: Zone
+  out: Message
+  // Whether to send signatures too.
+  signed: Bool
+  aliases: Int = 0
+
+  var fn follow(self, name: String, number: Int) {
+    let cut = self.zone.cut(name, number)
+    if cut != "" {
+      self.refer(cut)
+      return
+    }
+    // Below a name with a DNAME, every name is another one elsewhere.
+    match self.zone.renaming(name) {
+      some(r) -> {
+        self.rename(name, number, r)
+        return
+      }
+      none -> {}
+    }
+    if self.zone.has(name) {
+      self.found(name, name, number)
+      return
+    }
+    var encloser = domains.parent(name)
+    while not self.zone.has(encloser) {
+      encloser = domains.parent(encloser)
+    }
+    let wild = "*.{encloser == "." ? "" : encloser}"
+    if self.zone.has(wild) {
+      let before = self.out.answers.len()
+      self.found(name, wild, number)
+      if self.signed {
+        self.prove(self.zone.proofs_of_wildcard(name, encloser, self.out.answers.len() > before))
+      }
+      return
+    }
+    self.out.code = kinds.NXDomain
+    self.nothing()
+    if self.signed {
+      self.prove(self.zone.proofs_of_absence(name, encloser))
+    }
+  }
+
+  // The records of `at`, given the name that was asked for.
+  var fn found(self, name: String, at: String, number: Int) {
+    let records = self.zone.at(at)
+    let alias = of_kind(records, 5)
+    // NSEC and RRSIG records stand beside a CNAME: they are the name's own.
+    if alias.len() > 0 and number != 5 and number != 255 and number != 46 and number != 47 {
+      self.answers(name, records, 5)
+      self.aliases += 1
+      match alias[0].data {
+        CNAME(target) -> {
+          if self.aliases < MAX_ALIASES and domains.is_under(target, self.zone.origin) {
+            self.follow(target, number)
+          }
+        }
+        _ -> {}
+      }
+      return
+    }
+    var some_found = false
+    if number == 255 {
+      for r in records {
+        let n = r.data.number()
+        if n != 46 or self.signed {
+          self.out.answers.push(renamed_to(r, name))
+        }
+      }
+      some_found = records.len() > 0
+    } else {
+      some_found = of_kind(records, number).len() > 0
+      self.answers(name, records, number)
+    }
+    if not some_found {
+      self.nothing()
+      if self.signed {
+        self.prove(self.zone.proofs_of_nothing(at))
+      }
+    }
+  }
+
+  var fn answers(self, name: String, records: List[Record], number: Int) {
+    for r in of_kind(records, number) {
+      self.out.answers.push(renamed_to(r, name))
+    }
+    if self.signed and number != 46 {
+      for r in signatures(records, number) {
+        self.out.answers.push(renamed_to(r, name))
+      }
+    }
+  }
+
+  // A name below one with a DNAME: the same one below the target.
+  var fn rename(self, name: String, number: Int, dname: Record) {
+    // The text of its data is the target alone.
+    let target = dname.data.text()
+    self.answers(dname.name, self.zone.at(dname.name), 39)
+    let labels = domains.labels(name)
+    let kept = labels.slice(0, labels.len() - domains.count(dname.name)).join(".")
+    let other = domains.full("{kept}.{target == "." ? "" : target}") catch _ {
+      // Too long to be a name (RFC 6672, 2.2).
+      self.out.code = kinds.YXDomain
+      return
+    }
+    self.out.answers.push(Record(name, data.CNAME(other), dname.ttl))
+    self.aliases += 1
+    if self.aliases < MAX_ALIASES and number != 5 and domains.is_under(other, self.zone.origin) {
+      self.follow(other, number)
+    }
+  }
+
+  // The servers of the part that others look after.
+  var fn refer(self, cut: String) {
+    let records = self.zone.at(cut)
+    // What is known from there on isn't this server's word.
+    if self.out.answers.len() == 0 {
+      self.out.authoritative = false
+    }
+    for r in of_kind(records, 2) {
+      self.out.authority.push(r)
+    }
+    if self.signed {
+      let ds = of_kind(records, 43)
+      if ds.len() > 0 {
+        for r in ds {
+          self.out.authority.push(r)
+        }
+        for r in signatures(records, 43) {
+          self.out.authority.push(r)
+        }
+      } else {
+        self.prove(self.zone.proofs_of_nothing(cut))
+      }
+    }
+  }
+
+  // The SOA record, which says how long "there's nothing" may be remembered.
+  var fn nothing(self) {
+    let records = self.zone.at(self.zone.origin)
+    for r in of_kind(records, 6) {
+      match r.data {
+        SOA(soa) -> {
+          let ttl = shorter(r.ttl, soa)
+          self.out.authority.push(Record(r.name, r.data, ttl, r.class, r.class_number))
+          if self.signed {
+            for s in signatures(records, 6) {
+              self.out.authority.push(Record(s.name, s.data, ttl, s.class, s.class_number))
+            }
+          }
+        }
+        _ -> {}
+      }
+    }
+  }
+
+  // NSEC or NSEC3 records with their signatures, each once.
+  var fn prove(self, names: List[String]) {
+    for name in names {
+      let records = self.zone.at(name)
+      for number in [47, 50] {
+        for r in of_kind(records, number) {
+          if not self.out.authority.contains(r) {
+            self.out.authority.push(r)
+            for r in signatures(records, number) {
+              self.out.authority.push(r)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // The addresses of the hosts in the answer, which will be asked for next.
+  var fn help(self) {
+    var done: List[String] = []
+    for part in [self.out.answers, self.out.authority] {
+      for r in part {
+        let host = match r.data {
+          NS(h) -> h
+          MX(_, h) -> h
+          SRV(_, _, _, h) -> h
+          SVCB(s) -> s.target == "." ? r.name : s.target
+          HTTPS(s) -> s.target == "." ? r.name : s.target
+          _ -> ""
+        }
+        let small = host.lower()
+        if host == "" or done.contains(small) or done.len() > 100 {
+          continue
+        }
+        done.push(small)
+        let records = self.zone.at(small)
+        for number in [1, 28] {
+          let addresses = of_kind(records, number)
+          for a in addresses {
+            if not self.out.answers.contains(a) {
+              self.out.additional.push(a)
+            }
+          }
+          if self.signed and addresses.len() > 0 {
+            for r in signatures(records, number) {
+              self.out.additional.push(r)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn shorter(ttl: Int, soa: Soa) -> Int {
+  soa.minimum < ttl ? soa.minimum : ttl
+}
+
+private fn renamed_to(r: Record, name: String) -> Record {
+  r.name == name ? r : Record(name, r.data, r.ttl, r.class, r.class_number)
+}
+
+// The signatures of the records of one kind.
+fn signatures(records: List[Record], number: Int) -> List[Record] {
+  var out: List[Record] = []
+  for r in records {
+    match r.data {
+      RRSIG(sig) -> {
+        if sig.covers == number {
+          out.push(r)
+        }
+      }
+      _ -> {}
+    }
+  }
+  out
+}
+
+// ================================================================ proofs
+
+extend Zone {
+  // The names whose NSEC or NSEC3 records prove that a name doesn't exist.
+  fn proofs_of_absence(self, name: String, encloser: String) -> List[String] {
+    let wild = "*.{encloser == "." ? "" : encloser}"
+    match self.hashes() {
+      some(p) -> {
+        [
+          hashing.owner(encloser, p, self.origin),
+          self.before(hashing.owner(closer(name, encloser), p, self.origin)),
+          self.before(hashing.owner(wild, p, self.origin)),
+        ]
+      }
+      none -> [self.before(name), self.before(wild)]
+    }
+  }
+
+  // That no name but the `*` answers. When it answers nothing, NSEC3 shows the name
+  // above it too (RFC 5155, 7.2.5).
+  fn proofs_of_wildcard(self, name: String, encloser: String, has_answer: Bool) -> List[String] {
+    match self.hashes() {
+      some(p) -> {
+        let next = self.before(hashing.owner(closer(name, encloser), p, self.origin))
+        has_answer ? [next] : [next, hashing.owner(encloser, p, self.origin)]
+      }
+      none -> [self.before(name)]
+    }
+  }
+
+  // That a name that is there has no such record.
+  fn proofs_of_nothing(self, name: String) -> List[String] {
+    match self.hashes() {
+      some(p) -> {
+        let owner = hashing.owner(name, p, self.origin)
+        if self.has(owner) {
+          return [owner]
+        }
+        // A part without a signature that was left out of the chain (opt-out).
+        var encloser = domains.parent(name)
+        while not self.has(hashing.owner(encloser, p, self.origin)) and domains.is_under(encloser, self.origin) {
+          encloser = domains.parent(encloser)
+        }
+        [hashing.owner(encloser, p, self.origin), self.before(hashing.owner(closer(name, encloser), p, self.origin))]
+      }
+      none -> [self.before(name)]
+    }
+  }
+}
+
+// The name right below `encloser` on the way to `name`.
+private fn closer(name: String, encloser: String) -> String {
+  let labels = domains.labels(name)
+  let from = labels.len() - domains.count(encloser) - 1
+  "{labels.slice(from, labels.len()).join(".")}."
+}

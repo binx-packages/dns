@@ -1,0 +1,295 @@
+/*
+  Zone files: one read as BIND reads it, mistakes with their line, limits, and changes.
+*/
+
+import dns
+import fs
+
+fn failure[T](answer: T!) -> String {
+  match answer {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+// The same, of something that gives nothing.
+fn trouble(done: !) -> String {
+  match done {
+    ok -> ""
+    err(e) -> e.message
+  }
+}
+
+fn load(name: String) -> String! {
+  fs.read("tests/data/files/{name}")
+}
+
+fn test_as_bind_reads_it() -> ! {
+  let options = dns.ZoneOptions(origin: "example.test", include: load)
+  let zone = dns.read_zone_with(load("main.zone")?, options)
+  var theirs: List[String] = []
+  for r in dns.read_records(load("compiled")?, dns.ZoneOptions()) {
+    theirs.push(r.text())
+  }
+  var mine: List[String] = []
+  for r in zone.records() {
+    mine.push(r.text())
+  }
+  theirs.sort()
+  mine.sort()
+  assert_eq(mine, theirs)
+
+  // What is written is read as the same zone.
+  assert_eq(dns.read_zone(zone.text())?.records(), zone.records())
+}
+
+fn test_mistakes_say_their_line() -> ! {
+  let head = "$ORIGIN a.test.\n@ 60 SOA a b 1 2 3 4 5\n"
+  let control = (Bytes.from_list([1]) ?? "".to_bytes()).to_string() ?? ""
+  let cases = [
+    ["www A \"192.0.2.1", "line 3: a quote isn't closed"],
+    ["www TXT b=\"192.0.2.1", "line 3: a quote isn't closed"],
+    ["www TXT ( a\nb\n", "line 3: a ( isn't closed"],
+    ["\n\nwww A 1.2.3.4 )\n", "line 5: a ) closes nothing"],
+    ["www", "line 3: the record of www.a.test. has no kind"],
+    ["www 60 IN", "line 3: the record of www.a.test. has no kind"],
+    ["www 60x A 1.2.3.4", "line 3: \"60x\" isn't a time to live, like 3600 or 1h30m"],
+    ["www IN B 1.2.3.4", "line 3: \"B\" isn't a kind of record"],
+    ["www A", "line 3: the A record of www.a.test. has no data"],
+    ["www A 1.2.3", "line 3: "],
+    ["www..b A 1.2.3.4", "line 3: \"www..b.a.test.\" isn't a name: there's nothing between two dots"],
+    ["$ORIGIN", "line 3: $ORIGIN takes one name"],
+    ["$ORIGIN a b", "line 3: $ORIGIN takes one name"],
+    ["$TTL soon", "line 3: $TTL takes seconds, like 3600 or 1h30m"],
+    ["$NOTHING", "line 3: $NOTHING isn't one of $ORIGIN, $TTL, $INCLUDE and $GENERATE"],
+    ["$INCLUDE other", "line 3: $INCLUDE \"other\" isn't allowed: give the option `include`"],
+    ["$INCLUDE", "line 3: $INCLUDE takes the name of a file, and may take an origin"],
+    ["$GENERATE 1-2 a", "line 3: $GENERATE takes numbers"],
+    ["$GENERATE 2-1 a$ A 1.2.3.$", "line 3: \"2-1\" isn't a range of numbers"],
+    ["$GENERATE 1-2/0 a$ A 1.2.3.$", "line 3: \"1-2/0\" isn't a range"],
+    ["$GENERATE 1 a$ A 1.2.3.$", "line 3: \"1\" isn't a range"],
+    ["$GENERATE 1-2/3/4 a$ A 1.2.3.$", "isn't a range"],
+    ["$GENERATE 0-65536 a$ A 1.2.3.4", "line 3: $GENERATE makes at most 65536 records here"],
+    ["$GENERATE 1-2 $GENERATE 1-2 a A 1.2.3.4", "line 3: $GENERATE makes records, nothing else"],
+    ["$GENERATE 1-2 $INCLUDE a A 1.2.3.4", "line 3: $GENERATE makes records, nothing else"],
+    ["$GENERATE 255-256 a$ A 1.2.3.$", "line 3: of $GENERATE 256, "],
+    ["$GENERATE 1-2 a$\{0 A 1.2.3.$", "a $\{ isn't closed"],
+    ["$GENERATE 1-2 a$\{-5} A 1.2.3.$", "isn't an offset, a width and a base"],
+    ["$GENERATE 1-2 a$\{0,300} A 1.2.3.$", "isn't an offset, a width and a base"],
+    ["$GENERATE 1-2 a$\{0,3,q} A 1.2.3.$", "\"q\" isn't a base"],
+    ["www NAPTR 1", "line 3: "],
+    ["www TYPE999 5", "line 3: the data of a TYPE999 record is written \\# 4 0a000001"],
+    ["www TYPE999 \\# 5 00", "line 3: 1 bytes follow, and the record says 5"],
+    ["www A 1.2.3.4 {control}", "line 3: "],
+  ]
+  for c in cases {
+    let why = failure(dns.read_records("{head}{c[0]}", dns.ZoneOptions()))
+    assert(why.contains(c[1]), "{c[0]}: {why}")
+  }
+  assert_eq(failure(dns.read_records(" A 1.2.3.4", dns.ZoneOptions())), "line 1: the first record has no name before it")
+  match dns.read_records("a A 1.2.3.4\nb A 1", dns.ZoneOptions()) {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.fields["line"] ?? "", "2")
+  }
+
+  // A quote may go over lines, and mistakes after it still have the right one.
+  assert(failure(dns.read_records("a TXT \"x\ny\"\nb A 1", dns.ZoneOptions())).starts_with("line 3: "))
+}
+
+fn test_files_in_files() -> ! {
+  let round = dns.ZoneOptions(include: fn(name: String) -> String! => "$INCLUDE {name}\n")
+  let why = failure(dns.read_records("$INCLUDE a", round))
+  assert(why.contains("files include each other more than 7 deep"), why)
+  let absent = dns.ZoneOptions(include: fn(name: String) -> String! => NotFound("no file {name}"))
+  assert_eq(failure(dns.read_records("\n$INCLUDE a", absent)), "line 2: $INCLUDE \"a\": no file a")
+  let wrong = dns.ZoneOptions(include: fn(name: String) -> String! => "\n\nb A 1")
+  assert(failure(dns.read_records("$INCLUDE a", wrong)).starts_with("a, line 3: "))
+}
+
+fn test_limits_of_files() -> ! {
+  let few = dns.ZoneOptions(max_records: 100)
+  assert_eq(dns.read_records("$GENERATE 1-100 a$ A 1.2.3.4\n", few)?.len(), 100)
+  let more = "$GENERATE 1-100 a$ A 1.2.3.4\nb A 1.2.3.4\n"
+  assert_eq(failure(dns.read_records(more, few)), "the zone has more than 100 records")
+  assert_eq(dns.read_records(more, dns.ZoneOptions(max_records: 0))?.len(), 101)
+}
+
+// ================================================================ a zone in the program
+
+fn zone() -> dns.Zone! {
+  dns.read_zone("$ORIGIN a.test.\n$TTL 60\n@ SOA ns hostmaster 5 2 3 4 5\n@ NS ns\nns A 192.0.2.1\nwww A 192.0.2.2\nb.c A 192.0.2.3\nd DNAME other.test.\n* MX 5 mail\n")
+}
+
+fn test_changing_a_zone() -> ! {
+  let z = zone()
+  let one = dns.record("www.a.test. 60 IN A 192.0.2.2")
+  z.add(dns.Record("shop.a.test", dns.A("192.0.2.9")))?
+  assert_eq(z.find("SHOP.a.test.", dns.TypeA).len(), 1)
+  assert(z.has("c.a.test"))
+  assert_eq(z.remove(one), true)
+  assert_eq(z.remove(one), false)
+  assert(not z.has("www.a.test"))
+  assert_eq(z.remove_name("shop.a.test"), 1)
+  assert_eq(z.remove_name("shop.a.test"), 0)
+  assert_eq(z.remove_name("b.c.a.test"), 1)
+  assert(not z.has("c.a.test"))
+  assert_eq(z.remove_kind("ns.a.test", dns.TypeA), 1)
+  assert(trouble(z.add(dns.Record("www.b.test", dns.A("192.0.2.9")))).contains("isn't in the zone a.test."))
+
+  // Changes with their history.
+  assert_eq(z.serial(), 5)
+  assert_eq(z.change([], [one]), 6)
+  let soa = dns.record("a.test. 60 IN SOA ns hostmaster 100 2 3 4 5")
+  assert_eq(z.change([], [soa]), 100)
+  assert_eq(z.find("a.test", dns.TypeSOA).len(), 1)
+  match z.changes_since(5) {
+    some(all) -> assert_eq(all.len(), 2)
+    none -> assert(false)
+  }
+  assert(match z.changes_since(4) { some(_) -> false, none -> true })
+  assert_eq(failure(z.change([], [dns.record("x.b.test. 1 IN A 1.2.3.4")?])), "x.b.test. isn't in the zone a.test.")
+
+  // The number after the last one is 1: 0 has a meaning of its own for some servers.
+  let last = dns.record("a.test. 60 IN SOA ns hostmaster 4294967295 2 3 4 5")
+  let round = dns.zone_of([last])
+  assert_eq(round.change([], []), 1)
+
+  // Another zone in its place.
+  z.replace(zone()?.records())?
+  assert_eq(z.text(), zone()?.text())
+  assert(trouble(z.replace(round_records()?)).contains("not a.test."))
+  for _ in 0..150 {
+    let _ = z.change([], [])?
+  }
+  assert(match z.changes_since(5) { some(_) -> false, none -> true })
+  assert(match z.changes_since(60) { some(_) -> true, none -> false })
+
+  let follow = dns.Change(dns.record("a.test. 60 IN SOA ns hostmaster 3 2 3 4 5")?, dns.record("a.test. 60 IN SOA ns hostmaster 4 2 3 4 5")?)
+  assert(trouble(z.follow(follow)).contains("another serial number than the zone's, 155"))
+}
+
+fn test_following_another_server() -> ! {
+  let z = zone()
+  let before = z.text()
+  let soa = z.soa_record()
+  let six = dns.record("a.test. 60 IN SOA ns hostmaster 6 2 3 4 5")
+  let www = z.find("www.a.test", dns.TypeA)
+  let shop = dns.record("shop.a.test. 60 IN A 192.0.2.9")
+  assert(www.len() > 0)
+
+  // What can't be done leaves the zone as it was.
+  assert(trouble(z.follow(dns.Change(soa, shop))).contains("ends with the SOA record"))
+  assert(trouble(z.follow(dns.Change(soa, six, www, [shop, dns.record("x.b.test. 1 IN A 1.2.3.4")?]))).contains("isn't in the zone"))
+  assert_eq(z.text(), before)
+  assert(failure(z.change(www, [shop, dns.record("x.b.test. 1 IN A 1.2.3.4")?])).contains("isn't in the zone"))
+  assert_eq(z.text(), before)
+
+  z.follow(dns.Change(soa, six, www, [shop]))?
+  assert_eq(z.serial(), 6)
+  assert(z.has("shop.a.test") and not z.has("www.a.test"))
+
+  // What changed, exactly: another alias takes the place of the one before, and a new
+  // time to live is the time of every record of its kind.
+  let web = dns.record("w.a.test. 60 IN CNAME a.a.test.")
+  let next = dns.record("w.a.test. 60 IN CNAME b.a.test.")
+  let later = dns.record("shop.a.test. 90 IN A 192.0.2.10")
+  z.change([], [web])
+  z.change([], [next, later])
+  match z.changes_since(7) {
+    some(all) -> {
+      assert_eq(all[0].removed, [web, shop])
+      assert_eq(all[0].added, [next, dns.record("shop.a.test. 90 IN A 192.0.2.9")?, later])
+    }
+    none -> assert(false)
+  }
+  z.replace([six, shop])?
+
+  // Back to the number before, and then on without a history: no way leads there, and
+  // looking for one ends.
+  z.follow(dns.Change(six, soa))?
+  z.follow(dns.Change(soa, six))?
+  z.add(dns.record("a.test. 60 IN SOA ns hostmaster 9 2 3 4 5")?)?
+  assert(match z.changes_since(5) { some(_) -> false, none -> true })
+
+  // Names that a new copy doesn't have go; a record that is there twice counts once.
+  z.replace([soa, shop, shop])?
+  assert_eq(z.records(), [soa, shop])
+  assert(z.remove(soa))
+  assert(match z.changes_since(5) { some(_) -> false, none -> true })
+}
+
+fn test_a_file_with_too_many_rounds() -> ! {
+  // Nobody calculates that many: the answer is the plain one.
+  let z = dns.read_zone("$ORIGIN a.test.\n@ 1 SOA a b 1 2 3 4 5\n@ 1 NSEC3PARAM 1 0 9999 -\nwww 1 A 192.0.2.1\n")
+  var q = dns.query("no.a.test", dns.TypeA)
+  q.edns = dns.Edns(dnssec: true)
+  let m = dns.authority([z]).answer(dns.Request(q, "", dns.Udp))
+  assert_eq(m.code, dns.NXDomain)
+}
+
+fn round_records() -> List[dns.Record]! {
+  dns.zone_of([dns.record("b.test. 60 IN SOA ns hostmaster 1 2 3 4 5")?])?.records()
+}
+
+fn test_zones_that_cannot_be() -> ! {
+  let soa = "@ 1 SOA a b 1 2 3 4 5\n"
+  assert_eq(failure(dns.read_zone("a.test. 1 A 1.2.3.4")), "there's no SOA record, and a zone starts with one")
+  assert(failure(dns.read_zone("{soa}a.test. 1 SOA a b 1 2 3 4 5")).contains("there are two SOA records"))
+  assert(failure(dns.read_zone("$ORIGIN a.\n{soa}b. 1 A 1.2.3.4")).contains("b. isn't in the zone a."))
+  let empty = dns.read_zone(soa)
+  assert_eq(empty.remove_name("."), 1)
+  assert_eq(failure(empty.serial()), "the zone . has no SOA record")
+  assert_eq(failure(empty.change([], [])), "the zone . has no SOA record")
+  assert_eq(failure(empty.soa()), "the zone . has no SOA record")
+  assert_eq(failure(empty.soa_record()), "the zone . has no SOA record")
+}
+
+fn test_answers_of_a_zone() -> ! {
+  let z = zone()
+  let q = dns.query("x.a.test", dns.TypeANY)
+  assert_eq(z.answer(q).answers.len(), 1)
+  assert_eq(z.answer(dns.query("a.test", dns.TypeANY)?).answers.len(), 2)
+  assert_eq(z.answer(dns.query("ns.a.test", dns.TypeANY)?).answers.len(), 1)
+
+  var other = q
+  other.purpose = dns.Status
+  assert_eq(z.answer(other).code, dns.NotImp)
+  other = q
+  other.questions = []
+  assert_eq(z.answer(other).code, dns.FormErr)
+
+  // What a DNAME makes of a name may be too long for one.
+  let long = "{"x".repeat(60)}.".repeat(4)
+  let far = dns.read_zone("$ORIGIN a.\n@ 1 SOA a b 1 2 3 4 5\nd DNAME {"y".repeat(60)}.b.\n")
+  assert_eq(far.answer(dns.query("{long}d.a.", dns.TypeA)?).code, dns.YXDomain)
+  assert_eq(far.answer(dns.query("x.d.a.", dns.TypeA)?).code, dns.NoError)
+
+  // The addresses of the hosts of a service come with it.
+  let s = dns.read_zone("$ORIGIN a.\n@ 1 SOA a b 1 2 3 4 5\ns SVCB 1 .\ns A 192.0.2.1\nt SVCB 1 s\n")
+  assert_eq(s.answer(dns.query("s.a.", dns.TypeSVCB)?).additional.len(), 1)
+  assert_eq(s.answer(dns.query("t.a.", dns.TypeSVCB)?).additional.len(), 1)
+}
+
+fn test_authority() -> ! {
+  var a = dns.authority([zone()?])
+  let q = dns.query("www.a.test", dns.TypeA)
+  let r = dns.Request(q, "192.0.2.77", dns.Tcp)
+  assert_eq(a.answer(r)?.code, dns.NoError)
+
+  // Not at the top of a zone, and IXFR without a serial number.
+  var m = q
+  m.questions[0].kind = dns.TypeAXFR
+  a.transfer_keys = ["*"]
+  assert_eq(a.answer(dns.Request(m, "", dns.Tcp))?.code, dns.NotAuth)
+  m.questions[0] = dns.query("a.test", dns.TypeIXFR)?.questions[0]
+  assert_eq(a.answer(dns.Request(m, "", dns.Tcp))?.code, dns.FormErr)
+  m.authority = [dns.record("a.test. 1 IN A 1.2.3.4")?]
+  assert_eq(a.answer(dns.Request(m, "", dns.Tcp))?.code, dns.FormErr)
+  m.questions[0].kind = dns.TypeAXFR
+  assert_eq(a.answer(dns.Request(m, "", dns.Udp))?.code, dns.FormErr)
+  assert_eq(a.answer(dns.Request(m, "", dns.Tcp))?.answers.len(), 8)
+
+  assert(a.remove("a.test"))
+  assert(not a.remove("a.test"))
+  assert_eq(a.answer(r)?.code, dns.Refused)
+}

@@ -1,0 +1,93 @@
+/*
+  sending: a message as bytes and as text, answers to it, and what a server may cut off
+  so that it fits. A part of `Message`.
+*/
+
+import messages.data.{Data}
+import messages.edns.{Edns}
+import messages.kinds.{Code}
+import messages.message.{Message, Record}
+import texts.showing
+import wire.writing
+
+extend Record {
+  // As a zone file has it: "example.com.	3600	IN	MX	10 mail.example.com."
+  fn text(self) -> String {
+    showing.record_text(self)
+  }
+}
+
+extend Data {
+  // "10 mail.example.com."
+  fn text(self) -> String {
+    showing.data_text(self)
+  }
+}
+
+extend Message {
+  // The bytes to send, with names written once and pointed to after. Invalid when
+  // something doesn't fit: a name that isn't one, more than 65,535 bytes.
+  fn write(self) -> Bytes! {
+    writing.write(self, true)
+  }
+
+  // The same with every name in full: longer, and some old programs ask for it.
+  fn write_uncompressed(self) -> Bytes! {
+    writing.write(self, false)
+  }
+
+  // As `dig` shows it.
+  fn text(self) -> String {
+    showing.message_text(self)
+  }
+
+  // An answer to this question, still empty: the same id and questions, and
+  // EDNS when the question had it.
+  fn reply(self, code: Code) -> Message {
+    let edns: Edns? = match self.edns {
+      some(e) -> Edns(dnssec: e.dnssec)
+      none -> none
+    }
+    Message(
+      id: self.id,
+      response: true,
+      purpose: self.purpose,
+      purpose_number: self.purpose_number,
+      recursion_desired: self.recursion_desired,
+      checking_disabled: self.checking_disabled,
+      code: code,
+      questions: self.questions,
+      edns: edns,
+    )
+  }
+
+  /*
+    The message in at most `size` bytes (at least 512, as DNS says). The records that
+    don't fit go, the last ones first, and `truncated` then says that there is more. It
+    doesn't say so for additional records, which are only a help, unless they are the
+    addresses of the servers to ask next. Invalid as with `write`.
+  */
+  fn fit(self, size: Int) -> Message! {
+    let counts = writing.fitting(self, size < 512 ? 512 : size)
+    let answers = counts[0]
+    let authority = counts[1]
+    let additional = counts[2]
+    if answers + authority + additional == self.answers.len() + self.authority.len() + self.additional.len() {
+      return self
+    }
+    var m = self
+    m.answers = self.answers.slice(0, answers)
+    m.authority = self.authority.slice(0, authority)
+    m.additional = self.additional.slice(0, additional)
+    for r in self.additional.slice(additional, self.additional.len()) {
+      if r.data.number() == 250 {
+        m.additional.push(r)
+      }
+    }
+    let referral = self.answers.len() == 0 and self.authority.len() > 0
+    if answers < self.answers.len() or authority < self.authority.len() or referral {
+      m.truncated = true
+    }
+    m
+  }
+}

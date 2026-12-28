@@ -1,0 +1,409 @@
+/*
+  server: answers questions over UDP and TCP, or over TLS.
+
+  Its handler gets a `Request` and gives the message to answer. Everything around it is
+  done here: what isn't a question, signatures, answers that don't fit, transfers in many
+  messages, slow clients, and too many at once.
+*/
+
+import asking.udp
+import asking.client.{Protocol}
+import asking.stream.{Incoming, Line}
+import messages.data.{Tsig}
+import messages.edns.{Edns}
+import messages.kinds
+import messages.message.{Message, Record}
+import net
+import process
+import shared
+import signing.tsig.{Key, Session}
+import time
+import tls
+import wire.{reading, writing}
+
+type Request {
+  message: Message
+  // The client's address over UDP and HTTPS. "" over TCP and TLS: BinX's `net` doesn't
+  // tell it.
+  client: String
+  protocol: Protocol
+  // The name of the key that signed it, or "".
+  key: String = ""
+}
+
+type Server {
+  // "127.0.0.1", "::1"; "" is every address of this computer.
+  address: String = ""
+  // 0: 53, or 853 with a certificate. -1: any free one, for tests.
+  port: Int = 0
+  // PEM files. With them the server speaks TLS only.
+  cert: String = ""
+  cert_key: String = ""
+  // The keys that questions may be signed with (TSIG).
+  keys: List[Key] = []
+  // The largest answer over UDP, in bytes. Longer ones are asked again over TCP.
+  size: Int = 1232
+  // How many processes read datagrams. 0: one for each two cores.
+  workers: Int = 0
+  // How many questions are being answered at once. What comes above it is dropped.
+  max_questions: Int = 10_000
+  // How many connections may be open.
+  max_connections: Int = 1000
+  // How long a connection may stay without a question, in milliseconds.
+  idle: Int = 10_000
+}
+
+// A server that answers.
+type Running {
+  port: Int
+  private processes: List[Process]
+  private listener: net.Listener
+  private sockets: List[udp.Socket]
+
+  // Stops it, and gives its port back. Questions that are being answered may stay
+  // without an answer.
+  fn stop(self) {
+    for p in self.processes {
+      p.stop_with("the DNS server stops")
+    }
+    // Nobody may still read from a socket when it closes.
+    self.wait()
+    self.listener.close_listener()
+    for s in self.sockets {
+      s.close()
+    }
+  }
+
+  // Waits until it stops: for the end of `main`.
+  fn wait(self) {
+    for p in self.processes {
+      let _ = p.wait()
+    }
+  }
+}
+
+/*
+  Starts a server, and goes on: `wait()` waits for its end. `handler` gives the answer to
+  each question, mostly from `Zone.answer`. When it fails, the client hears ServFail. It
+  runs for many questions at once, each in a process of its own.
+*/
+fn serve(server: Server, handler: fn(Request) -> Message!) -> Running! {
+  if (server.cert == "") != (server.cert_key == "") {
+    return Invalid("TLS takes a certificate and its private key: only one of them is given")
+  }
+  let encrypted = server.cert != ""
+  let wanted = server.port < 0 ? 0 : (server.port == 0 ? (encrypted ? 853 : 53) : server.port)
+  let job = Job(server, handler, shared.number(0), shared.number(0))
+  if encrypted {
+    let listener = secure_listener(server, wanted)
+    let p = spawn accept(fn() => listener.accept(), fn(c) => stream.Secure(c), client.Tls, job)
+    return Running(listener.tcp.port, [p], listener.tcp, [])
+  }
+
+  let both = sockets(server.address, server.port < 0 ? List.filled(20, 0) : [wanted])
+  var processes = [spawn accept(fn() => both.listener.accept(), fn(c) => stream.Plain(c), client.Tcp, job)]
+  let cores = (process.stats().workers + 1) / 2
+  var all = [both.socket]
+  for _ in 0..server.workers < 1 ? cores : server.workers {
+    let socket = both.socket.share()
+    all.push(socket)
+    processes.push(spawn read_datagrams(socket, job))
+  }
+  Running(both.listener.port, processes, both.listener, all)
+}
+
+private fn secure_listener(server: Server, port: Int) -> tls.Listener! {
+  if server.address != "" {
+    // BinX's `tls` takes an address, or the names of protocols (ALPN), not both.
+    return tls.listen_on(server.address, port, server.cert, server.cert_key)
+  }
+  tls.listen_using(port, server.cert, server.cert_key, "", ["dot"])
+}
+
+type Sockets {
+  socket: udp.Socket
+  listener: net.Listener
+}
+
+// The first of the ports that is free for both UDP and TCP. 0 is any: UDP picks one, and
+// then a program may have it for TCP already.
+fn sockets(address: String, ports: List[Int]) -> Sockets! {
+  var last: Error? = none
+  for wanted in ports {
+    let socket = udp.listen(address, wanted)
+    let listener = net.listen_on(address, socket.port()) catch e {
+      socket.close()
+      last = e
+      continue
+    }
+    return Sockets(socket, listener)
+  }
+  match last {
+    some(e) -> return e
+    none -> {}
+  }
+  Invalid("there's no port to try")
+}
+
+type Job {
+  server: Server
+  handler: fn(Request) -> Message!
+  // Questions and connections of this moment.
+  questions: shared.Number
+  connections: shared.Number
+}
+
+// ================================================================ datagrams
+
+private fn read_datagrams(socket: udp.Socket, job: Job) {
+  var quiet = 0
+  while true {
+    match socket.next(quiet == 0 ? udp.LOOK : 0) {
+      some(d) -> {
+        quiet = 0
+        if job.questions.get() < job.server.max_questions {
+          job.questions.add(1)
+          let p = spawn answer_datagram(socket, d, job)
+          spawn count_out(p, job.questions)
+        }
+      }
+      none -> {
+        quiet += 1
+        // After two seconds without a question the first one may wait a little more.
+        time.sleep(quiet < 2000 ? 1 : 4)
+      }
+    }
+  }
+}
+
+private fn answer_datagram(socket: udp.Socket, d: udp.Datagram, job: Job) {
+  for bytes in answers(d.data, d.address() catch "", client.Udp, job.server, job.handler) {
+    socket.answer(d, bytes)
+  }
+}
+
+// ================================================================ connections
+
+// Takes the connections that `next` gives. `none`: the system has no more room for one,
+// so it waits a little.
+fn accept[C](next: fn() -> C?, line: fn(C) -> Line, protocol: Protocol, job: Job) {
+  while true {
+    match next() {
+      some(conn) -> taken(line(conn), protocol, job)
+      none -> time.sleep(10)
+    }
+  }
+}
+
+private fn taken(line: Line, protocol: Protocol, job: Job) {
+  if job.connections.get() >= job.server.max_connections {
+    line.close()
+    return
+  }
+  job.connections.add(1)
+  let p = spawn answer_connection(line, protocol, job)
+  spawn count_out(p, job.connections)
+}
+
+// Counts one less when a process ends, however it ends: the handler may crash.
+private fn count_out(p: Process, number: shared.Number) {
+  let _ = p.wait()
+  number.add(-1)
+}
+
+private fn answer_connection(line: Line, protocol: Protocol, job: Job) {
+  var come = Incoming(line)
+  while true {
+    let next = come.next(time.now_ms() + job.server.idle) catch _ {
+      break
+    }
+    come = next
+    let bytes = come.message ?? "".to_bytes()
+    if bytes.len() == 0 {
+      break
+    }
+    var open = true
+    for out in answers(bytes, "", protocol, job.server, job.handler) {
+      open = open and sent(line, out, job.server.idle)
+    }
+    if not open {
+      break
+    }
+  }
+  line.close()
+}
+
+private fn sent(line: Line, bytes: Bytes, ms: Int) -> Bool {
+  match line.send(bytes, time.now_ms() + ms) {
+    ok -> true
+    err(_) -> false
+  }
+}
+
+// ================================================================ one question
+
+/*
+  The messages that answer the bytes of a question: one, none for what isn't a question
+  at all, and many for the transfer of a zone.
+*/
+fn answers(
+  bytes: Bytes,
+  address: String,
+  protocol: Protocol,
+  server: Server,
+  handler: fn(Request) -> Message!,
+) -> List[Bytes] {
+  // Answers aren't answered, or two servers would talk forever.
+  if bytes.len() < 12 or bytes.byte(2) > 127 {
+    return []
+  }
+  let question = reading.read(bytes, false) catch _ {
+    return [bare(bytes, 1)]
+  }
+  // What the handler gave may not be a message that can be written: ServFail.
+  answered(question, bytes, address, protocol, server, handler) catch _ {
+    [bare(bytes, 2)]
+  }
+}
+
+private fn answered(
+  question: Message,
+  bytes: Bytes,
+  address: String,
+  protocol: Protocol,
+  server: Server,
+  handler: fn(Request) -> Message!,
+) -> List[Bytes]! {
+  // Who signed it, and whether rightly.
+  var plain = question
+  var session: Session? = none
+  var name = ""
+  match tsig.signature(question) {
+    some(t) -> {
+      let who = question.additional[question.additional.len() - 1].name
+      let key = match key_of(server.keys, who) {
+        some(k) -> k
+        none -> return [tsig.unsigned_refusal(question, t, 17).write()?]
+      }
+      let checked = Session(key).check(bytes, time.now().unix()) catch _ {
+        return refused(question, t, key, bytes)
+      }
+      plain = checked.message
+      session = checked.session
+      name = key.name
+    }
+    none -> {}
+  }
+
+  let has_edns = match plain.edns {
+    some(e) -> {
+      if e.version > 0 {
+        var out = plain.reply(kinds.BadVers)
+        out.edns = Edns()
+        return finish(out, session)
+      }
+      true
+    }
+    none -> false
+  }
+  var out = handler(Request(plain, address, protocol, name)) catch _ {
+    return finish(plain.reply(kinds.ServFail), session)
+  }
+  out.id = question.id
+  out.response = true
+  if not has_edns {
+    out.edns = none
+  }
+  if protocol != client.Udp {
+    let kind = plain.questions.len() == 1 ? plain.questions[0].kind : kinds.TypeA
+    if kind == kinds.TypeAXFR or kind == kinds.TypeIXFR {
+      return in_parts(out, session)
+    }
+    return finish(fitting(out, writing.LARGEST - 400), session)
+  }
+
+  let asked = match plain.edns {
+    some(e) -> e.size
+    none -> 512
+  }
+  let most = asked < server.size ? asked : server.size
+  // The signature takes its place too.
+  let room = match session {
+    some(s) -> s.key.name.len() + 120
+    none -> 0
+  }
+  finish(fitting(out, (most < 512 ? 512 : most) - room), session)
+}
+
+private fn fitting(m: Message, most: Int) -> Message {
+  m.fit(most) catch _ {
+    m.reply(kinds.ServFail)
+  }
+}
+
+private fn finish(m: Message, session: Session?) -> List[Bytes]! {
+  match session {
+    some(s) -> [s.sign(m, time.now().unix())?.bytes]
+    none -> [m.write()?]
+  }
+}
+
+// An answer that only has the id of the question and a code: 1 is FormErr, 2 ServFail.
+private fn bare(bytes: Bytes, code: Int) -> Bytes {
+  let id = bytes.slice(0, 2).to_list()
+  var out: List[Byte] = [id[0], id[1], 128 | bytes.byte(2) & 0x79, code]
+  for b in [0, 0, 0, 0, 0, 0, 0, 0] {
+    out.push(b)
+  }
+  out.to_bytes()
+}
+
+private fn key_of(keys: List[Key], name: String) -> Key? {
+  for k in keys {
+    if k.name.lower() == name.lower() {
+      return k
+    }
+  }
+  none
+}
+
+// Whether the signature is wrong, or only the clock.
+private fn refused(question: Message, t: Tsig, key: Key, bytes: Bytes) -> List[Bytes]! {
+  let checked = Session(key).check(bytes, t.signed) catch _ {
+    return [tsig.unsigned_refusal(question, t, 16).write()?]
+  }
+  [checked.session.sign_with(checked.message.reply(kinds.NotAuth), time.now().unix(), 18)?.bytes]
+}
+
+// A zone in as many messages as it takes, about 16,000 bytes each: larger ones can't
+// point back to every name.
+private fn in_parts(m: Message, session: Session?) -> List[Bytes]! {
+  var out: List[Bytes] = []
+  var at = session
+  var records: List[Record] = []
+  var size = 0
+  for i in 0..m.answers.len() {
+    let r = m.answers[i]
+    records.push(r)
+    size += r.name.len() + 60 + writing.size_about(r.data)
+    if size < 16_000 and i < m.answers.len() - 1 {
+      continue
+    }
+    var part = m
+    part.answers = records
+    if out.len() > 0 {
+      part.questions = []
+    }
+    match at {
+      some(s) -> {
+        let signed = s.sign(part, time.now().unix())
+        out.push(signed.bytes)
+        at = signed.session
+      }
+      none -> out.push(part.write()?)
+    }
+    records = []
+    size = 0
+  }
+  out.len() == 0 ? finish(m, session) : out
+}

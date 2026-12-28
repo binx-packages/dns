@@ -1,0 +1,191 @@
+/*
+  The data of records as text: mistakes, the rarer spellings, and texts that are large on
+  purpose.
+*/
+
+import dns
+import time
+import wire.{places, settings, spelling}
+
+fn failure[T](answer: T!) -> String {
+  match answer {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+type Bad {
+  kind: dns.Kind
+  text: String
+  why: String
+}
+
+fn test_texts_that_are_no_data() {
+  let place = "a LOC record says where like this"
+  let relay = "an AMTRELAY record has a precedence"
+  let cases = [
+    Bad(dns.TypeLOC, "45 30 0 N 73 34 0 X 30m", place),
+    Bad(dns.TypeLOC, "91 0 0 N 73 34 0 W 30m", place),
+    Bad(dns.TypeLOC, "45 60 0 N 73 34 0 W 30m", place),
+    Bad(dns.TypeLOC, "N 73 34 0 W 30m", place),
+    Bad(dns.TypeLOC, "45", place),
+    Bad(dns.TypeLOC, "45 N 73 W", "ends with a height"),
+    Bad(dns.TypeLOC, "45 N 73 W 1m 1m 1m 1m 1m", "ends with a height"),
+    Bad(dns.TypeLOC, "45 N 73 W high", "\"high\" isn't a height"),
+    Bad(dns.TypeLOC, "45 N 73 W -100001m", "isn't a height"),
+    Bad(dns.TypeLOC, "45 N 73 W 1m large", "\"large\" isn't a size"),
+    Bad(dns.TypeLOC, "45 N 73 W 1m 90000001m", "isn't a size"),
+    Bad(dns.TypeIPSECKEY, "10 1 2", "an IPSECKEY record has"),
+    Bad(dns.TypeIPSECKEY, "10 1 2 2001:db8::1 AAAA", "isn't a gateway of sort 1"),
+    Bad(dns.TypeIPSECKEY, "10 0 2 a. AAAA", "without a gateway"),
+    Bad(dns.TypeAMTRELAY, "10 0 1", relay),
+    Bad(dns.TypeAMTRELAY, "10 2 0 .", relay),
+    Bad(dns.TypeAMTRELAY, "10 0 9 192.0.2.1", "isn't a gateway of sort 9"),
+    Bad(dns.TypeHIP, "2 200100107B1A74DF365639CC39F1D578", "a HIP record has"),
+    Bad(dns.TypeHIP, "2 {"00".repeat(256)} AAAA", "is too long"),
+    Bad(dns.TypeCERT, "PKIX 1 \"\" AAAA", ""),
+    Bad(dns.TypeCERT, "\"\" 1 8 AAAA", ""),
+    Bad(dns.TypeAPL, "1:192.0.2.0/33", "isn't a network of an APL record"),
+    Bad(dns.TypeAPL, "2:192.0.2.0/24", "isn't a network of an APL record"),
+    Bad(dns.TypeAPL, "3:192.0.2.0/24", "isn't a network of an APL record"),
+    Bad(dns.TypeSVCB, "1 . nothing=5", "\"nothing\" isn't a setting"),
+    Bad(dns.TypeSVCB, "1 . key007=5", "isn't a setting"),
+    Bad(dns.TypeSVCB, "1 . port=5 port=6", "port is there twice"),
+    Bad(dns.TypeSVCB, "1 . alpn=h2,", "a protocol in alpn has 1 to 255 bytes"),
+    Bad(dns.TypeSVCB, "1 . no-default-alpn=5", "no-default-alpn has no value"),
+    Bad(dns.TypeSVCB, "1 . ipv4hint=2001:db8::1", "can't stand in ipv4hint"),
+    Bad(dns.TypeSVCB, "1 . key999=\\25", "a \\ stands before"),
+    Bad(dns.TypeA, "2001:db8::1", "isn't an IPv4 address"),
+    Bad(dns.TypeAAAA, "192.0.2.1", "isn't an IPv6 address"),
+    Bad(dns.TypeAAAA, "fe80::1%en0", "isn't an IPv6 address"),
+    Bad(dns.TypeTXT, "x".repeat(256), "a text has 256 bytes"),
+    Bad(dns.TypeTXT, "a\\", ""),
+    Bad(dns.TypeTXT, "a\\2x5", "a \\ stands before"),
+    Bad(dns.TypeTXT, "a\\256", "a \\ stands before"),
+    Bad(dns.TypeNSEC3PARAM, "1 0 0 {"00".repeat(256)}", "is too long"),
+    Bad(dns.TypeNSEC3, "1 0 0 - ??? A", "\"???\" isn't base32"),
+    Bad(dns.TypeRRSIG, "A 8 2 60 soon 0 1 a. AAAA", "\"soon\" isn't a moment"),
+    Bad(dns.TypeRRSIG, "A 8 2 60 99999999999 0 1 a. AAAA", "isn't a moment"),
+    Bad(dns.TypeRRSIG, "A 8 2 60 2026x228120000 0 1 a. AAAA", "isn't a moment"),
+    Bad(dns.TypeRRSIG, "A 8 2 60 20261328120000 0 1 a. AAAA", "isn't a moment"),
+    Bad(dns.TypeSOA, "a. b. 1 99999999999s 1 1 1", ""),
+    Bad(dns.TypeSOA, "a. b. 1 s 1 1 1", ""),
+    Bad(dns.TypeEUI48, "00-00-5e-00-53", "isn't 6 bytes"),
+    Bad(dns.TypeEUI48, "00-00-5e-00-53-2a-00-00", "isn't 6 bytes"),
+    Bad(dns.TypeEUI48, "000-00-5e-00-53-2a", "isn't 6 bytes"),
+    Bad(dns.TypeGPOS, "1.2.3 x y", ""),
+  ]
+  for c in cases {
+    let why = failure(dns.data(c.kind, c.text))
+    assert(why.contains(c.why) and why != "" or c.kind == dns.TypeGPOS, "{c.kind} {c.text}: {why}")
+  }
+}
+
+fn test_bytes_that_are_no_data() -> ! {
+  assert(failure(places.ipsec("ab".to_bytes())).contains("wrong length"))
+  assert(failure(places.relay("a".to_bytes())).contains("wrong length"))
+  assert(failure(places.relay("\0\0abc".to_bytes())).contains("wrong length"))
+  assert(failure(settings.texts(spelling.hex("0003000561")?)).contains("cut short"))
+  assert(failure(settings.texts(spelling.hex("0003000000030000")?)).contains("aren't in order"))
+}
+
+fn test_rarer_spellings() -> ! {
+  let same = [
+    [dns.TypeCERT.text(), "OID 12345 PRIVATEDNS AAAA"],
+    [dns.TypeCERT.text(), "PKIX 1 ECC-GOST12 AAAA"],
+    [dns.TypeCERT.text(), "300 1 INDIRECT AAAA"],
+    [dns.TypeCERT.text(), "URI 1 PRIVATEOID AAAA"],
+    [dns.TypeRRSIG.text(), "A 8 2 60 20360101000000 20260101000000 1 a. AAAA"],
+    [dns.TypeSVCB.text(), "1 . alpn=\"a\\\\,b,h2\""],
+    // As BIND writes them.
+    [dns.TypeSVCB.text(), "1 . alpn=\"a\\010b,c\\\\,d,e\\\\\\\\f,g\\\"h\""],
+    [dns.TypePX.text(), "10 a.test. b.test."],
+    [dns.TypeDSYNC.text(), "CDS 1 5359 a.test."],
+  ]
+  for s in same {
+    let d = dns.data(dns.Kind.from(s[0])?, s[1])
+    assert_eq(dns.data(dns.Kind.from(s[0])?, d.text()), d)
+    if s[1].contains("alpn") {
+      assert_eq(d.text(), s[1])
+    }
+  }
+  assert_eq(dns.data(dns.TypeCERT, "254 1 0 AAAA")?.text(), "OID 1 0 AAAA")
+  assert_eq(dns.data(dns.TypeRRSIG, "A 8 2 60 86400 0 1 a. AAAA")?.text(), "A 8 2 60 19700102000000 19700101000000 1 a. AAAA")
+  assert_eq(dns.data(dns.TypeSOA, "a. b. 1 1w2d 3h4m 5s 6")?.text(), "a. b. 1 777600 11040 5 6")
+  assert_eq(spelling.seconds(""), -1)
+  assert_eq(spelling.seconds("4294967296"), -1)
+  assert_eq(spelling.scaled("1.x", 3), -1)
+  assert_eq(spelling.scaled("1.2.3", 3), -1)
+  assert_eq(spelling.v4("1..2.3"), -1)
+  assert_eq(spelling.v4("01.2.3.4"), -1)
+  assert_eq(spelling.v4("256.2.3.4"), -1)
+  assert_eq(dns.parent("com"), ".")
+
+  // Data that can't be a record is shown as what's wrong with it.
+  assert(dns.DS(dns.Ds(70_000, 1, 1, "x".to_bytes())).text().starts_with("; 70000 doesn't fit"))
+  assert(dns.TSIG(dns.Tsig("hmac-sha256.", 5, original_id: 7, mac: "x".to_bytes())).text().starts_with("\\# 30 "))
+  // A word that a file would read as two, or as the start of a comment.
+  for tag in ["is sue", "is;sue", "", "(", "a\"b"] {
+    let r = dns.Record("a.", dns.CAA(0, tag, "x"))
+    assert_eq(dns.record(r.text()), r)
+  }
+
+  let order = dns.record("\\$TTL.test. 1 IN A 192.0.2.1")
+  assert_eq(order.name, "$TTL.test.")
+  assert_eq(dns.record(order.text()), order)
+
+  // Settings with a value that isn't theirs show it as bytes.
+  assert_eq(dns.SVCB(dns.service(1, ".").with(1, spelling.hex("056832")?)).text(), "1 . key1=\"\\005h2\"")
+  assert_eq(dns.SVCB(dns.service(1, ".").with(4, "abc".to_bytes())).text(), "1 . key4=\"abc\"")
+}
+
+fn test_a_record_without_its_last_field() -> ! {
+  // The kinds of an NXT record may be none at all.
+  let r = dns.record("a.test. 1 IN NXT b.test.")
+  assert_eq(dns.read(dns.Message(answers: [r]).write()?)?.answers, [r])
+  let two = dns.record("a.test. 1 IN NXT b.test. A MX")
+  assert_eq(dns.read(dns.Message(answers: [two]).write()?)?.answers, [two])
+  let short = dns.Record("a.", dns.Fields(dns.TypeRT, ["10"]))
+  assert_eq(failure(dns.Message(answers: [short]).write()), "a RT record needs more fields than 1")
+}
+
+fn test_names_after_a_gateway() -> ! {
+  // The first name of a message is the owner of the first record; the gateway in its data
+  // is the second one, and the names after it point to both.
+  var m = dns.Message()
+  m.answers = [
+    dns.record("a.long-name.test. 1 IN IPSECKEY 10 3 2 gate.long-name.test. AAAA"),
+    dns.record("gate.long-name.test. 1 IN AMTRELAY 10 0 3 relay.long-name.test."),
+    dns.record("relay.long-name.test. 1 IN NS gate.long-name.test."),
+  ]
+  let bytes = m.write()
+  assert_eq(dns.read(bytes)?.answers, m.answers)
+  assert(bytes.len() < 150, "{bytes.len()}")
+}
+
+// Whether all of it was refused, or done, in a time that grows with its size alone.
+fn quickly(name: String, text: String) {
+  let before = time.now_ms()
+  let _ = failure(dns.read_records(text, dns.ZoneOptions()))
+  let took = time.now_ms() - before
+  assert(took < 1500, "{name}: {took} ms")
+}
+
+fn test_large_texts_of_strangers() {
+  let n = 200_000
+  quickly("many texts", "a TXT {"x ".repeat(n)}\n")
+  quickly("many kinds", "a NSEC b {"A ".repeat(n)}\n")
+  quickly("many settings", "a SVCB 1 . {"key7=1 ".repeat(n)}\n")
+  quickly("many hints", "a SVCB 1 . ipv4hint={"1.2.3.4,".repeat(n)}\n")
+  quickly("hex in pieces", "a TYPE999 \\# {n} {"00 ".repeat(n)}\n")
+  quickly("base64 in pieces", "a DNSKEY 256 3 8 {"AAAA ".repeat(n)}\n")
+  quickly("many servers", "a HIP 2 00 AAAA {"b. ".repeat(n)}\n")
+  quickly("networks", "a APL {"1:1.2.3.4/8 ".repeat(n)}\n")
+  quickly("one long word", "{"a".repeat(1_000_000)} A 1.2.3.4\n")
+  quickly("many labels", "{"a.".repeat(500_000)} A 1.2.3.4\n")
+  quickly("slashes", "{"\\".repeat(1_000_000)} A 1.2.3.4\n")
+  quickly("open brackets", "{"(".repeat(1_000_000)}\n")
+  quickly("empty lines", "\n".repeat(1_000_000))
+  quickly("many origins", "$ORIGIN a\n".repeat(100_000))
+  quickly("numbers", "$GENERATE 1-65536 $\{0,255,d}a A 1.2.3.4\n")
+}

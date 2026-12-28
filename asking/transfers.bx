@@ -1,0 +1,245 @@
+/*
+  transfers: a whole zone from its server (AXFR, RFC 5936), or only what changed (IXFR,
+  RFC 1995), and the word that it changed (NOTIFY, RFC 1996). A part of `Client`.
+*/
+
+import asking.client.{Client, is_answer}
+import asking.stream.{Incoming, Line}
+import messages.data.{Soa}
+import messages.domains
+import messages.kinds
+import messages.message.{Message, Question, Record}
+import messages.preparing
+import signing.tsig.{Session}
+import time
+import wire.reading
+import zones.changing.{Change}
+import zones.zone.{Zone}
+
+// What a server says when it's asked what changed.
+enum News {
+  // Nothing: the serial number is the newest.
+  Same
+  // Step by step, from the serial that was asked about.
+  Steps(changes: List[Change])
+  // The server doesn't know the steps any more: every record of the zone.
+  Whole(records: List[Record])
+}
+
+extend Client {
+  /*
+    Every record of a zone, the SOA first. A server gives it only to those it knows: by
+    their address or by the `key` of the client. The question goes over TCP, or over TLS
+    when that is the client's protocol; `timeout` is for each message of the answer.
+  */
+  fn transfer(self, zone: String) -> List[Record]! {
+    let question = Message(questions: [Question(domains.full(zone)?, kinds.TypeAXFR)])
+    let records = self.receive(question)
+    records.slice(0, records.len() - 1)
+  }
+
+  // What changed in a zone since a serial number.
+  fn changes(self, zone: String, serial: Int) -> News! {
+    let name = domains.full(zone)
+    let mine = Soa(primary: ".", mailbox: ".", serial: serial, refresh: 0, retry: 0, expire: 0, minimum: 0)
+    let question = Message(
+      questions: [Question(name, kinds.TypeIXFR)],
+      authority: [Record(name, data.SOA(mine), 0)],
+    )
+    news(self.receive(question))
+  }
+
+  // Tells a server that a zone changed, so that it comes and looks.
+  fn notify(self, zone: String) -> ! {
+    let question = Message(
+      purpose: kinds.Notify,
+      authoritative: true,
+      questions: [Question(domains.full(zone)?, kinds.TypeSOA)],
+    )
+    let answer = self.send(question)
+    if answer.code != kinds.NoError {
+      return Forbidden("{self.server} didn't take the notice about {zone}: {answer.code}")
+    }
+  }
+
+  // The records of all the messages of an answer, from the SOA to the SOA.
+  private fn receive(self, asked: Message) -> List[Record]! {
+    var question = asked
+    question.id = preparing.new_id()
+    let line = self.line()
+    let records = self.received(line, question) catch e {
+      line.close()
+      return e
+    }
+    line.close()
+    records
+  }
+
+  private fn received(self, line: Line, question: Message) -> List[Record]! {
+    let zone = question.questions[0].name
+    let sent = self.outgoing(question)
+    line.send(sent.bytes, time.now_ms() + self.timeout)
+    var session = sent.session
+    var come = Incoming(line)
+    var out: List[Record] = []
+    // How often the SOA with the newest serial number came, and which one that is.
+    var ends = Ending()
+    var all_signed = true
+    while true {
+      come = come.next(time.now_ms() + self.timeout)
+      let bytes = match come.message {
+        some(b) -> b
+        none -> return Unavailable("the server closed the connection before the end of the zone")
+      }
+      var m = reading.read(bytes, false)
+      if not is_answer(m, question) and m.questions.len() > 0 or m.id != question.id or not m.response {
+        return Invalid("the server sent something that isn't a part of the zone")
+      }
+      if m.code != kinds.NoError and session_is_none(session) {
+        refused(self.server, zone, m)?
+      }
+      match session {
+        some(s) -> {
+          let checked = s.check(bytes, time.now().unix())
+          m = checked.message
+          session = checked.session
+          all_signed = checked.signed
+        }
+        none -> {}
+      }
+      if m.code != kinds.NoError {
+        refused(self.server, zone, m)?
+      }
+      for r in m.answers {
+        if ends.done {
+          return Invalid("records came after the end of the zone")
+        }
+        if not domains.is_under(r.name, zone) {
+          return Invalid("{r.name} came, which isn't in the zone {zone}")
+        }
+        ends = ends.after(r, out.len())
+        if out.len() == 0 and r.data.number() != 6 {
+          return Invalid("the zone doesn't start with its SOA record")
+        }
+        out.push(r)
+      }
+      if ends.done or question.questions[0].kind == kinds.TypeIXFR and out.len() == 1 {
+        if not all_signed {
+          return Unauthorized("the last message of the zone isn't signed")
+        }
+        return out
+      }
+      if out.len() == 0 {
+        return Invalid("the server sent an empty answer")
+      }
+    }
+  }
+}
+
+private fn session_is_none(session: Session?) -> Bool {
+  match session {
+    some(_) -> false
+    none -> true
+  }
+}
+
+private fn refused(server: String, zone: String, m: Message) -> ! {
+  Forbidden("{server} doesn't give the zone {zone}: {m.code}")
+}
+
+/*
+  Finds the end of a transfer. A whole zone ends when its first SOA comes again. One of
+  changes has SOAs in between: after its first record comes the old SOA, then what went,
+  the next SOA, what came, and so on; the last one has the newest serial, twice.
+*/
+private type Ending {
+  newest: Int = -1
+  // Whether the second record is a SOA too: then it's a transfer of changes.
+  steps: Bool = false
+  // How many SOAs with the newest serial came.
+  times: Int = 0
+  done: Bool = false
+
+  fn after(self, r: Record, before: Int) -> Ending {
+    let serial = match r.data {
+      SOA(s) -> s.serial
+      _ -> return self
+    }
+    var e = self
+    if before == 0 {
+      e.newest = serial
+    }
+    if before == 1 and serial != e.newest {
+      e.steps = true
+    }
+    if serial == e.newest {
+      e.times += 1
+      e.done = e.times == (e.steps ? 3 : 2)
+    }
+    e
+  }
+}
+
+// What the records of an IXFR mean.
+private fn news(records: List[Record]) -> News! {
+  if records.len() == 1 {
+    return Same
+  }
+  let last = records.len() - 1
+  if records[1].data.number() != 6 or records.len() == 2 {
+    return Whole(records.slice(0, last))
+  }
+  var out: List[Change] = []
+  var at = 1
+  while at < last {
+    let from = records[at]
+    var gone: List[Record] = []
+    var came: List[Record] = []
+    at += 1
+    while at < last and records[at].data.number() != 6 {
+      gone.push(records[at])
+      at += 1
+    }
+    let to = records[at]
+    at += 1
+    while at < last and records[at].data.number() != 6 {
+      came.push(records[at])
+      at += 1
+    }
+    out.push(Change(from, to, gone, came))
+  }
+  Steps(out)
+}
+
+// ================================================================ a copy that follows
+
+extend Zone {
+  /*
+    Makes this zone the same as the one of another server, which `client` asks: with
+    the steps when the server has them. Gives whether anything changed.
+
+      let copy = dns.copy_of("example.com.", main)?
+      every few minutes: copy.refresh(main)
+  */
+  @ignorable
+  fn refresh(self, client: Client) -> Bool! {
+    match client.changes(self.origin, self.serial())? {
+      Same -> false
+      Steps(changes) -> {
+        for c in changes {
+          self.follow(c)?
+        }
+        true
+      }
+      Whole(records) -> {
+        self.replace(records)?
+        true
+      }
+    }
+  }
+}
+
+// The zone of another server.
+fn copy_of(zone: String, client: Client) -> Zone! {
+  Zone.of(client.transfer(zone))
+}

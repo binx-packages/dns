@@ -1,0 +1,24 @@
+/*
+  preparing: messages to send, with a number nobody can guess.
+*/
+
+import crypto
+import messages.domains
+import messages.edns.{Edns}
+import messages.kinds.{Kind}
+import messages.message.{Message, Question}
+
+// The number that an answer must repeat, from the system's secure generator.
+fn new_id() -> Int {
+  crypto.random_bytes(2).uint16_be(0)
+}
+
+// A question for a resolver: it may ask others, and may answer up to 1,232 bytes.
+fn query(name: String, kind: Kind) -> Message! {
+  Message(
+    id: new_id(),
+    recursion_desired: true,
+    questions: [Question(domains.full(name)?, kind)],
+    edns: Edns(),
+  )
+}

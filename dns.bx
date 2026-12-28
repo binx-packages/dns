@@ -1,0 +1,311 @@
+/*
+  dns: the names of the internet, for BinX: ask, answer, and look after zones.
+
+    import dns
+
+    // What a program mostly wants.
+    let r = dns.system_resolver()?
+    r.addresses("www.example.com")                 // ["192.0.2.10", "2001:db8::10"]
+    r.mail_servers("example.com")                  // the first one to try comes first
+
+    // One question to one server.
+    let answer = dns.Client("192.0.2.53").ask("example.com", dns.TypeMX)?
+    print(answer.text())
+
+    // A server.
+    let zone = dns.read_zone(fs.read("example.com.zone")?)?
+    let running = dns.serve(dns.Server(), fn(q) => zone.answer(q.message))?
+    running.wait()
+
+  UDP isn't in BinX's `net` yet: the package has a little C for it, so whoever uses it
+  allows it "c" in `binx.json`.
+
+  This file is the door. What messages have is in messages/, their bytes in wire/, their
+  texts in texts/, zones in zones/, signatures in signing/, and the two sides of the
+  network in asking/ and answering/.
+*/
+
+export answering.authority.{Authority}
+export answering.server.{Request, Running, Server}
+export asking.cache.{Cache}
+export asking.client.{Client, Connection, Protocol}
+export asking.resolver.{MailServer, Resolver, Target}
+export asking.system.{Settings}
+export asking.transfers.{News}
+export messages.data.{
+  Data,
+  Dnskey,
+  Ds,
+  Naptr,
+  Nsec3,
+  Nsec3Param,
+  Rrsig,
+  Soa,
+  Tsig,
+}
+export messages.edns.{ClientNetwork, Edns, Option, OptionKind, Reason, Trouble}
+export messages.kinds.{Class, Code, Kind, Purpose}
+export messages.message.{Message, Question, Record}
+export messages.services.{Param, Service}
+export signing.algorithms.{Algorithm, Digest}
+export signing.dane.{Matching, Selector, Usage}
+export signing.keys.{Role, ZoneKey}
+export signing.tsig.{Key, Mac, Session}
+export signing.zones.{SignOptions}
+export zones.changing.{Change}
+export zones.reading.{ZoneOptions}
+export zones.updating.{ZoneUpdate}
+export zones.zone.{Zone}
+
+import answering.web
+import http
+import messages.{domains, preparing}
+import signing.{hashing, rrsets}
+import wire.reading as bytes_of
+
+// ================================================================ messages
+
+// The message in these bytes. Invalid says what's wrong with them, for each byte a
+// stranger may send; what comes after the message is passed over.
+fn read(bytes: Bytes) -> Message! {
+  bytes_of.read(bytes, false)
+}
+
+// The same, and Invalid when bytes come after the message.
+fn read_exact(bytes: Bytes) -> Message! {
+  bytes_of.read(bytes, true)
+}
+
+// A question, to send with `Client.send`: with a random id, and EDNS.
+fn query(name: String, kind: Kind) -> Message! {
+  preparing.query(name, kind)
+}
+
+// ================================================================ records
+
+// A record from a line of a zone file: "www.example.com. 300 IN A 192.0.2.10".
+fn record(line: String) -> Record! {
+  let all = reading.read(line, ZoneOptions())
+  if all.len() != 1 {
+    return Invalid("one record was expected, and there are {all.len()}")
+  }
+  all[0]
+}
+
+// The data of a kind from its text: data(dns.TypeMX, "10 mail.example.com.").
+fn data(kind: Kind, text: String) -> Data! {
+  record(". {kind} {text}").data
+}
+
+// TXT data from a text of any length: what is over 255 bytes goes in several pieces.
+fn txt(text: String) -> Data {
+  data.txt(text)
+}
+
+// What an SVCB or HTTPS record says: dns.HTTPS(dns.service(1, ".").port(8443)).
+fn service(priority: Int, target: String) -> Service {
+  Service(priority, target)
+}
+
+// The numbers of kinds, as NSEC records have them.
+fn kinds_of(kinds: List[Kind]) -> List[Int] {
+  data.kinds_of(kinds)
+}
+
+// ================================================================ names
+
+// A name with its last dot, as this package writes them. Invalid when it isn't one.
+fn full_name(text: String) -> String! {
+  domains.full(text)
+}
+
+fn is_name(text: String) -> Bool {
+  domains.is_name(text)
+}
+
+// labels("www.example.com.") is ["www", "example", "com"].
+fn labels(name: String) -> List[String] {
+  domains.labels(name)
+}
+
+// What a name is below: "example.com." for "www.example.com.".
+fn parent(name: String) -> String {
+  domains.parent(name)
+}
+
+// Whether two names are the same: capitals and a last dot don't count.
+fn same_name(a: String, b: String) -> Bool {
+  domains.same(a, b)
+}
+
+// Whether a name is a zone's own or below it.
+fn is_under(name: String, zone: String) -> Bool {
+  domains.is_under(name, zone)
+}
+
+// How many labels two names have in common at their end.
+fn common_labels(a: String, b: String) -> Int {
+  domains.common(a, b)
+}
+
+// -1, 0 or 1: which name comes first in the order of DNSSEC.
+fn compare_names(a: String, b: String) -> Int! {
+  domains.compare(a, b)
+}
+
+// Where the names of an address are: "10.2.0.192.in-addr.arpa.".
+fn reverse_name(address: String) -> String! {
+  domains.reverse_name(address)
+}
+
+// Where the TLSA records of a service are: "_443._tcp.example.com.".
+fn tlsa_name(port: Int, protocol: String, name: String) -> String! {
+  domains.tlsa_name(port, protocol, name)
+}
+
+// Where the SMIMEA records of a mail address are.
+fn smimea_name(mail: String) -> String! {
+  domains.smimea_name(mail)
+}
+
+// Where the OPENPGPKEY records of a mail address are.
+fn openpgp_name(mail: String) -> String! {
+  domains.openpgp_name(mail)
+}
+
+// ================================================================ zones
+
+// The zone of a zone file. Invalid says the line.
+fn read_zone(text: String) -> Zone! {
+  zone.from_text(text, ZoneOptions())
+}
+
+// The same with an origin, a time to live, or files that it may include.
+fn read_zone_with(text: String, options: ZoneOptions) -> Zone! {
+  zone.from_text(text, options)
+}
+
+// The zone of these records, which start with a SOA or have one somewhere.
+fn zone_of(records: List[Record]) -> Zone! {
+  Zone.of(records)
+}
+
+// Only the records of a zone file, one after the other as they stand there.
+fn read_records(text: String, options: ZoneOptions) -> List[Record]! {
+  reading.read(text, options)
+}
+
+// The zone of another server, which gives it to `client`.
+fn copy_of(zone: String, client: Client) -> Zone! {
+  transfers.copy_of(zone, client)
+}
+
+// An update to send (RFC 2136): dns.update("example.com.").add(record).message().
+fn update(zone: String) -> ZoneUpdate {
+  updating.update(zone)
+}
+
+// ================================================================ asking
+
+// A resolver that asks these servers, by their IP addresses.
+fn resolver(servers: List[String]) -> Resolver {
+  resolver.resolver(servers)
+}
+
+// A resolver that asks in other ways: over TLS or HTTPS, at another port.
+fn resolver_of(clients: List[Client]) -> Resolver {
+  resolver.of_clients(clients)
+}
+
+// A resolver as this computer has it, from /etc/resolv.conf and /etc/hosts.
+fn system_resolver() -> Resolver! {
+  resolver.system_resolver()
+}
+
+// Room for so many answers. Resolvers with the same cache share it.
+fn cache(entries: Int) -> Cache {
+  cache.cache(entries)
+}
+
+// What the text of a resolv.conf says.
+fn read_settings(text: String) -> Settings {
+  system.read_settings(text)
+}
+
+// The addresses of each name in the text of a hosts file.
+fn read_hosts(text: String) -> Map[String, List[String]] {
+  system.read_hosts(text)
+}
+
+// ================================================================ answering
+
+// Starts a server. `handler` answers each question; `authority(zones).answer` is one.
+fn serve(settings: Server, handler: fn(Request) -> Message!) -> Running! {
+  server.serve(settings, handler)
+}
+
+// Answers from zones: questions, transfers, updates and notices.
+fn authority(zones: List[Zone]) -> Authority {
+  authority.authority(zones)
+}
+
+// Answers a request of a web server: DNS over HTTPS. Only the `keys` of `server` count.
+fn answer_http(request: http.Request, server: Server, handler: fn(Request) -> Message!) -> http.Response {
+  web.answer_http(request, server, handler)
+}
+
+// ================================================================ signatures
+
+// A secret that two servers share (TSIG): its name, and the secret in base64.
+fn key(name: String, secret: String, algorithm: Mac) -> Key! {
+  tsig.key(name, secret, algorithm)
+}
+
+// A new key that signs a zone. EcdsaP256 is the one to take.
+fn new_key(zone: String, algorithm: Algorithm, role: Role) -> ZoneKey! {
+  keys.generate(zone, algorithm, role, 2048)
+}
+
+// The same, for RSA with another size: 2048 to 4096 bits.
+fn new_rsa_key(zone: String, algorithm: Algorithm, role: Role, bits: Int) -> ZoneKey! {
+  keys.generate(zone, algorithm, role, bits)
+}
+
+// The key of the two files that BIND's dnssec-keygen writes, `.key` and `.private`.
+fn read_key(public_text: String, private_text: String) -> ZoneKey! {
+  keys.read(public_text, private_text)
+}
+
+// The number that signatures and DS records call a key by.
+fn key_tag(key: Dnskey) -> Int {
+  rrsets.key_tag(key)
+}
+
+// The DS record that the zone above has for a key.
+fn ds_of(zone: String, key: Dnskey, digest: Digest) -> Ds! {
+  rrsets.ds_of(domains.full(zone)?, key, digest)
+}
+
+/*
+  Checks that an RRSIG record signs `records` by the key of a DNSKEY record, at a moment
+  in seconds since 1970. Invalid says what's wrong. Whether the key can be trusted is
+  another question: a `Resolver` with `dnssec: true` answers both.
+*/
+fn check_signature(signature: Record, key: Record, records: List[Record], at: Int) -> ! {
+  rrsets.check(signature, key, records, at)
+}
+
+// The hash of a name in NSEC3 records: 20 bytes.
+fn nsec3_hash(name: String, salt: Bytes, iterations: Int) -> Bytes! {
+  hashing.hash(domains.full(name)?, salt, iterations)
+}
+
+// The data of a TLSA record for a certificate in DER.
+fn tlsa(certificate: Bytes, usage: Usage, selector: Selector, matching: Matching) -> Data! {
+  dane.tlsa(certificate, usage, selector, matching)
+}
+
+// Whether a TLSA record's data is one of this certificate.
+fn tlsa_matches(data: Data, certificate: Bytes) -> Bool {
+  dane.tlsa_matches(data, certificate)
+}

@@ -1,0 +1,10 @@
+{
+  "name": "dns",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "ip": "../ip"
+  },
+  "c": {
+    "parallel": true
+  }
+}

@@ -1,0 +1,97 @@
+/*
+  compare: the messages of tests/data beside Rust's hickory-proto. `write` gives the bytes
+  that this package writes, for hickorycheck to read; `check FILE` reads what hickorycheck
+  wrote and says how often the two agree.
+
+    tools/rust/compare.sh
+*/
+
+import dns
+import fs
+import json
+import os
+import messages.message.{Message}
+import texts.showing
+import wire.spelling
+
+type Line {
+  wire: String
+}
+
+fn wires(name: String) -> List[Bytes]! {
+  var out: List[Bytes] = []
+  for l in fs.read("tests/data/{name}.jsonl")?.trim().split("\n") {
+    let line: Line = json.decode(l)
+    out.push(spelling.hex(line.wire))
+  }
+  out
+}
+
+fn texts(m: Message) -> List[String] {
+  var out = [m.code.text(), "{m.id}"]
+  for part in [m.answers, m.authority, m.additional] {
+    for r in part {
+      out.push(showing.record_text(r).lower())
+    }
+  }
+  out
+}
+
+fn main() -> ! {
+  let args = os.args()
+  let list = args[0]
+  let all = wires(list)
+  if args.len() == 1 {
+    for w in all {
+      match dns.read(w) {
+        ok(m) -> print(m.write()?.hex())
+        err(_) -> print(w.hex())
+      }
+    }
+    return
+  }
+  let theirs = fs.read(args[1])?.trim().split("\n")
+  var same = 0
+  var both_refuse = 0
+  var only_here = 0
+  var only_there = 0
+  var other = 0
+  for i in 0..all.len() {
+    match dns.read(all[i]) {
+      ok(m) -> {
+        if theirs[i] == "-" {
+          only_here += 1
+          print("only here: {m.answers.len()} {all[i].hex().slice(0, 60)}")
+          continue
+        }
+        let after = dns.read(spelling.hex(theirs[i])?) catch e {
+          other += 1
+          print("what it writes can't be read: {e.message}")
+          continue
+        }
+        if texts(after) == texts(m) {
+          same += 1
+          continue
+        }
+        other += 1
+        let a = texts(m)
+        let b = texts(after)
+        for n in 0..a.len() {
+          if n >= b.len() or a[n] != b[n] {
+            print("here  {a[n]}\nthere {n < b.len() ? b[n] : "-"}")
+            break
+          }
+        }
+      }
+      err(e) -> {
+        if theirs[i] == "-" {
+          both_refuse += 1
+        } else {
+          only_there += 1
+          print("only there: {e.message}")
+        }
+      }
+    }
+  }
+  print("{list}: {same} the same, {both_refuse} refused by both, {only_here} read only here, {only_there} only there, {other} different")
+}

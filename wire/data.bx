@@ -1,0 +1,278 @@
+/*
+  data: the bytes of each kind of record. A part of `Writer`.
+*/
+
+import ip
+import messages.data.{Data, Dnskey, Ds, Rrsig}
+import messages.services.{Service}
+import wire.{fields, pointing, spelling}
+import wire.writing.{Writer}
+
+extend Writer {
+  var fn data(self, data: Data) {
+    match data {
+      A(address) -> self.address(address, 4)
+      AAAA(address) -> self.address(address, 16)
+      NS(host) -> self.name(host, true)
+      CNAME(target) -> self.name(target, true)
+      DNAME(target) -> self.name(target, false)
+      PTR(host) -> self.name(host, true)
+      MX(preference, host) -> {
+        self.two(preference)
+        self.name(host, true)
+      }
+      TXT(parts) -> {
+        if parts.len() == 0 {
+          self.fail("a TXT record has at least one text")
+        }
+        for p in parts {
+          self.short(p)
+        }
+      }
+      SOA(soa) -> {
+        self.name(soa.primary, true)
+        self.name(soa.mailbox, true)
+        let all = soa.serial | soa.refresh | soa.retry | soa.expire | soa.minimum
+        if all < 0 or all > 0xffffffff {
+          self.fail("a number of the SOA record doesn't fit in four bytes")
+        }
+        self.out = put_five(self.out, soa.serial, soa.refresh, soa.retry, soa.expire, soa.minimum)
+      }
+      SRV(priority, weight, port, host) -> {
+        self.two(priority)
+        self.two(weight)
+        self.two(port)
+        self.name(host, false)
+      }
+      SVCB(service) -> self.service(service)
+      HTTPS(service) -> self.service(service)
+      _ -> self.rare(data)
+    }
+  }
+
+  private var fn address(self, text: String, size: Int) {
+    if size == 4 {
+      let n = spelling.v4(text)
+      if n >= 0 {
+        self.four(n)
+        return
+      }
+    }
+    match ip.address(text) {
+      ok(a) -> {
+        let bytes = a.bytes()
+        if bytes.len() != size or a.zone() != "" {
+          self.fail("\"{text}\" isn't an {size == 4 ? "IPv4" : "IPv6"} address")
+        }
+        self.out.append(bytes)
+      }
+      err(e) -> self.fail(e.message)
+    }
+  }
+
+  private var fn service(self, s: Service) {
+    self.two(s.priority)
+    self.name(s.target, false)
+    var last = -1
+    for p in s.params {
+      if p.key <= last {
+        self.fail("the settings of a service go in order, each once: {p.key} comes after {last}")
+      }
+      last = p.key
+      self.two(p.key)
+      self.two(p.value.len())
+      self.out.append(p.value)
+    }
+  }
+
+  @noinline
+  private var fn rare(self, data: Data) {
+    match data {
+      CAA(flags, tag, value) -> {
+        self.one(flags)
+        self.short(tag.to_bytes())
+        self.out.append(value.to_bytes())
+      }
+      URI(priority, weight, target) -> {
+        self.two(priority)
+        self.two(weight)
+        self.out.append(target.to_bytes())
+      }
+      NAPTR(rule) -> {
+        self.two(rule.order)
+        self.two(rule.preference)
+        self.short(rule.flags.to_bytes())
+        self.short(rule.services.to_bytes())
+        self.short(rule.regexp.to_bytes())
+        self.name(rule.replacement, false)
+      }
+      TLSA(usage, selector, matching, bytes) -> self.print(usage, selector, matching, bytes)
+      SMIMEA(usage, selector, matching, bytes) -> self.print(usage, selector, matching, bytes)
+      SSHFP(algorithm, kind, print) -> {
+        self.one(algorithm)
+        self.one(kind)
+        self.out.append(print)
+      }
+      DS(ds) -> self.ds(ds)
+      CDS(ds) -> self.ds(ds)
+      DNSKEY(key) -> self.dnskey(key)
+      CDNSKEY(key) -> self.dnskey(key)
+      RRSIG(sig) -> {
+        self.signed_part(sig)
+        self.out.append(sig.signature)
+      }
+      NSEC(next, kinds) -> {
+        self.name(next, false)
+        self.out.append(spelling.bitmap(kinds))
+      }
+      NSEC3(range) -> {
+        self.one(range.hash)
+        self.one(range.flags)
+        self.two(range.iterations)
+        self.short(range.salt)
+        self.short(range.next)
+        self.out.append(spelling.bitmap(range.kinds))
+      }
+      NSEC3PARAM(param) -> {
+        self.one(param.hash)
+        self.one(param.flags)
+        self.two(param.iterations)
+        self.short(param.salt)
+      }
+      TSIG(tsig) -> {
+        self.name(tsig.algorithm, false)
+        self.two(tsig.signed >> 32)
+        self.four(tsig.signed & 0xffffffff)
+        self.two(tsig.fudge)
+        self.two(tsig.mac.len())
+        self.out.append(tsig.mac)
+        self.two(tsig.original_id)
+        self.two(tsig.error)
+        self.two(tsig.other.len())
+        self.out.append(tsig.other)
+      }
+      Fields(kind, texts) -> {
+        let layout = fields.layout_of(kind.number())
+        if layout == "" {
+          self.fail("{kind} records have no fields: give their bytes with dns.Other")
+          return
+        }
+        if layout.contains("n") or layout.contains("N") {
+          self.with_names(kind.number(), layout, texts)
+          return
+        }
+        if layout == "R" and texts.len() > 3 {
+          self.fields(kind.number(), layout, texts.slice(0, 3))
+          for host in texts.slice(3, texts.len()) {
+            self.name(host, false)
+          }
+          return
+        }
+        let from = self.out.len()
+        self.fields(kind.number(), layout, texts)
+        // The gateway of an IPSECKEY and of an AMTRELAY record.
+        if self.wrong == "" and layout == "I" and texts[1] == "3" {
+          self.known(from + 3)
+        }
+        if self.wrong == "" and layout == "M" and texts[2] == "3" {
+          self.known(from + 2)
+        }
+      }
+      Other(_, bytes) -> self.out.append(bytes)
+      _ -> {}
+    }
+  }
+
+  private var fn fields(self, number: Int, layout: String, texts: List[String]) {
+    match fields.write(texts, number, layout, ".") {
+      ok(bytes) -> self.out.append(bytes)
+      err(e) -> self.fail(e.message)
+    }
+  }
+
+  // Field by field, so that the names are known to those that come after.
+  private var fn with_names(self, number: Int, layout: String, texts: List[String]) {
+    for i in 0..layout.len() {
+      let letter = layout.byte(i)
+      if i >= texts.len() {
+        // Kinds, of which there may be none (NXT), or a field that is missing.
+        match fields.write(texts, number, layout, ".") {
+          ok(_) -> {}
+          err(e) -> self.fail(e.message)
+        }
+        return
+      }
+      if letter == 110 or letter == 78 {
+        self.name(texts[i], letter == 110)
+      } else if i == layout.len() - 1 {
+        self.fields(number, layout.slice(i, i + 1), texts.slice(i, texts.len()))
+      } else {
+        self.fields(number, layout.slice(i, i + 1), [texts[i]])
+      }
+    }
+  }
+
+  // The name at `at`, which came with other bytes, for the names after it to point to.
+  private var fn known(self, at: Int) {
+    var end = at
+    while self.out[end] != 0 {
+      end += self.out[end] + 1
+    }
+    if self.compress and end > at {
+      if self.table.len() == 0 and self.first_at >= 0 {
+        self.table = pointing.point(self.table, self.out, self.first_at)
+      }
+      self.first_at = 0
+      self.table = pointing.point(self.table, self.out, at)
+    }
+  }
+
+  private var fn print(self, usage: Int, selector: Int, matching: Int, bytes: Bytes) {
+    self.one(usage)
+    self.one(selector)
+    self.one(matching)
+    self.out.append(bytes)
+  }
+
+  private var fn ds(self, ds: Ds) {
+    self.two(ds.tag)
+    self.one(ds.algorithm)
+    self.one(ds.digest_kind)
+    self.out.append(ds.digest)
+  }
+
+  private var fn dnskey(self, key: Dnskey) {
+    self.two(key.flags)
+    self.one(key.protocol)
+    self.one(key.algorithm)
+    self.out.append(key.key)
+  }
+
+  // An RRSIG without its signature: the part that is signed too.
+  var fn signed_part(self, sig: Rrsig) {
+    let small = sig.algorithm | sig.labels
+    let middle = sig.covers | sig.tag
+    let large = sig.original_ttl | sig.expires | sig.starts
+    if small < 0 or small > 255 or middle < 0 or middle > 65535 or large < 0 or large > 0xffffffff {
+      self.fail("a number of the RRSIG record doesn't fit in its place")
+    }
+    let first = sig.covers << 16 | sig.algorithm << 8 | sig.labels
+    self.out = put_five(self.out, first, sig.original_ttl, sig.expires, sig.starts, sig.tag << 16)
+    // The tag has two bytes.
+    let _ = self.out.pop()
+    let _ = self.out.pop()
+    self.name(sig.signer, false)
+  }
+}
+
+private fn put_five(before: List[Byte], a: Int, b: Int, c: Int, d: Int, e: Int) -> List[Byte] {
+  var out = before
+  for i in 0..5 {
+    let n = i == 0 ? a : (i == 1 ? b : (i == 2 ? c : (i == 3 ? d : e)))
+    out.push(n >> 24 & 255)
+    out.push(n >> 16 & 255)
+    out.push(n >> 8 & 255)
+    out.push(n & 255)
+  }
+  out
+}

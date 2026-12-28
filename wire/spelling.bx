@@ -1,0 +1,400 @@
+/*
+  spelling: small pieces of data as text and back: strings with escapes, hex, base32,
+  numbers, kinds as bits, and the names of algorithms.
+*/
+
+import base64
+import messages.kinds.{kind_text}
+import wire.names
+
+// ================================================================ texts
+
+// The bytes as a zone file has them between quotes: \" and \\, and \DDD for what isn't
+// plain text.
+fn escape(bytes: Bytes) -> String {
+  escaped_letters(bytes).to_bytes().to_string() ?? ""
+}
+
+private fn escaped_letters(bytes: Bytes) -> List[Byte] {
+  var out: List[Byte] = []
+  for i in 0..bytes.len() {
+    let b = bytes.byte(i)
+    if b < 32 or b > 126 {
+      out.push(92)
+      out.push(48 + b / 100)
+      out.push(48 + b / 10 % 10)
+      out.push(48 + b % 10)
+    } else {
+      if b == 34 or b == 92 {
+        out.push(92)
+      }
+      out.push(b)
+    }
+  }
+  out
+}
+
+fn unescape(text: String) -> Bytes! {
+  if not text.contains("\\") {
+    return text.to_bytes()
+  }
+  let out = plain_letters(text)
+  if out.len() == 0 {
+    return Invalid("a \\ stands before a character, or before three digits up to 255")
+  }
+  out.to_bytes()
+}
+
+// Nothing when a \ stands before nothing that it can.
+private fn plain_letters(text: String) -> List[Byte] {
+  var out: List[Byte] = []
+  var at = 0
+  while at < text.len() {
+    var b = text.byte(at)
+    at += 1
+    if b == 92 {
+      b = names.escaped(text, at)
+      if b < 0 {
+        out.truncate(0)
+        return out
+      }
+      at += b > 255 ? 3 : 1
+    }
+    out.push(b & 255)
+  }
+  out
+}
+
+fn is_digits(text: String) -> Bool {
+  for i in 0..text.len() {
+    if text.byte(i) < 48 or text.byte(i) > 57 {
+      return false
+    }
+  }
+  text != ""
+}
+
+// ================================================================ numbers
+
+// "300" in `size` bytes.
+fn number(text: String, size: Int) -> Bytes! {
+  let most = (1 << size * 8) - 1
+  let n = is_digits(text) and text.len() < 12 ? text.to_int() ?? -1 : -1
+  if n < 0 or n > most {
+    return Invalid("\"{text}\" isn't a whole number from 0 to {most}")
+  }
+  bytes_of(n, size)
+}
+
+// Seconds, or "1h30m" and "2W": weeks, days, hours, minutes and seconds. -1 when it
+// isn't one, or doesn't fit in 32 bits.
+fn seconds(text: String) -> Int {
+  var sum = 0
+  var n = -1
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b >= 48 and b <= 57 {
+      n = n < 0 ? b - 48 : n * 10 + b - 48
+      if n > 0xffffffff {
+        return -1
+      }
+      continue
+    }
+    let unit = match b | 32 {
+      119 -> 604800
+      100 -> 86400
+      104 -> 3600
+      109 -> 60
+      115 -> 1
+      _ -> 0
+    }
+    if n < 0 or unit == 0 {
+      return -1
+    }
+    sum += n * unit
+    n = -1
+  }
+  if text == "" {
+    return -1
+  }
+  sum += n < 0 ? 0 : n
+  sum > 0xffffffff ? -1 : sum
+}
+
+fn bytes_of(n: Int, size: Int) -> Bytes {
+  var out: List[Byte] = []
+  for i in 0..size {
+    out.push(n >> (size - 1 - i) * 8 & 255)
+  }
+  out.to_bytes()
+}
+
+// "192.0.2.1" as a number; -1 when it isn't written so.
+fn v4(text: String) -> Int {
+  var n = 0
+  var part = -1
+  var dots = 0
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b == 46 {
+      if part < 0 {
+        return -1
+      }
+      n = n << 8 | part
+      part = -1
+      dots += 1
+    } else {
+      if b < 48 or b > 57 or part == 0 {
+        return -1
+      }
+      part = part < 0 ? b - 48 : part * 10 + b - 48
+      if part > 255 {
+        return -1
+      }
+    }
+  }
+  dots == 3 and part >= 0 ? n << 8 | part : -1
+}
+
+fn is_v4(text: String) -> Bool {
+  v4(text) >= 0
+}
+
+// The bytes after their length, which takes `head` bytes itself.
+fn sized(bytes: Bytes, head: Int) -> Bytes {
+  bytes_of(bytes.len(), head) + bytes
+}
+
+// A decimal number of a file as a whole one: scaled("1.5", 3) is 1500. -1 when it
+// isn't one, or has more places.
+fn scaled(text: String, places: Int) -> Int {
+  let parts = text.split(".")
+  let after = parts.len() == 2 ? parts[1] : ""
+  if parts.len() > 2 or not is_digits(parts[0]) or parts[0].len() > 10 or after.len() > places {
+    return -1
+  }
+  if after != "" and not is_digits(after) {
+    return -1
+  }
+  "{parts[0]}{after.pad_right(places, "0")}".to_int() ?? -1
+}
+
+// ================================================================ hex and its cousins
+
+fn hex(text: String) -> Bytes! {
+  var out: List[Byte] = []
+  var high = -1
+  for i in 0..text.len() {
+    let n = digit(text.byte(i))
+    if n < 0 {
+      return Invalid("\"{short(text)}\" isn't hex")
+    }
+    if high < 0 {
+      high = n
+    } else {
+      out.push(high << 4 | n)
+      high = -1
+    }
+  }
+  if high >= 0 {
+    return Invalid("\"{short(text)}\" has half a byte too many")
+  }
+  out.to_bytes()
+}
+
+@inline
+private fn digit(b: Int) -> Int {
+  if b >= 48 and b <= 57 {
+    return b - 48
+  }
+  let small = b | 32
+  small >= 97 and small <= 102 ? small - 87 : -1
+}
+
+fn base64_bytes(text: String) -> Bytes! {
+  match base64.decode(text) {
+    some(b) -> b
+    none -> Invalid("\"{short(text)}\" isn't base64")
+  }
+}
+
+private fn short(text: String) -> String {
+  if text.len() <= 40 {
+    return text
+  }
+  "{text.to_bytes().slice(0, 40).to_string_lossy()}..."
+}
+
+let BASE32 = "0123456789abcdefghijklmnopqrstuv"
+
+// Base32 with the alphabet that keeps the order of the bytes, without "=".
+fn base32(bytes: Bytes) -> String {
+  base32_letters(bytes).to_bytes().to_string() ?? ""
+}
+
+private fn base32_letters(bytes: Bytes) -> List[Byte] {
+  var out: List[Byte] = []
+  var kept = 0
+  var bits = 0
+  for i in 0..bytes.len() {
+    kept = (kept << 8 | bytes.byte(i)) & 0xfff
+    bits += 8
+    while bits >= 5 {
+      bits -= 5
+      out.push(BASE32.byte(kept >> bits & 31))
+    }
+  }
+  if bits > 0 {
+    out.push(BASE32.byte(kept << 5 - bits & 31))
+  }
+  out
+}
+
+fn base32_bytes(text: String) -> Bytes! {
+  var out: List[Byte] = []
+  var kept = 0
+  var bits = 0
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    let small = b | 32
+    let n = b >= 48 and b <= 57 ? b - 48 : (small >= 97 and small <= 118 ? small - 87 : -1)
+    if n < 0 {
+      return Invalid("\"{short(text)}\" isn't base32")
+    }
+    kept = (kept << 5 | n) & 0xfff
+    bits += 5
+    if bits >= 8 {
+      bits -= 8
+      out.push(kept >> bits & 255)
+    }
+  }
+  out.to_bytes()
+}
+
+// "00-00-5e-00-53-2a", or "0014:4fff:ff20:ee64" with `by_two`.
+fn pairs(bytes: Bytes, by_two: Bool) -> String {
+  var out: List[String] = []
+  for part in bytes.records(by_two ? 2 : 1) {
+    out.push(part.hex())
+  }
+  out.join(by_two ? ":" : "-")
+}
+
+// The way back, for the layouts 6, 8 and i.
+fn pair_bytes(text: String, letter: Int) -> Bytes! {
+  let mark = letter == 105 ? ":" : "-"
+  let size = letter == 54 ? 6 : 8
+  var out = "".to_bytes()
+  for part in text.split(mark) {
+    let whole = letter == 105 ? part.pad_left(4, "0") : part
+    if whole.len() != (letter == 105 ? 4 : 2) {
+      return Invalid("\"{short(text)}\" isn't {size} bytes with a {mark} between them")
+    }
+    out = out + hex(whole)
+    if out.len() > size {
+      break
+    }
+  }
+  out.len() == size ? out : Invalid("\"{short(text)}\" isn't {size} bytes with a {mark} between them")
+}
+
+// ================================================================ kinds as bits
+
+/*
+  The kinds that a name has: blocks of 256 numbers, one bit each, the lowest block
+  first (RFC 4034, 4.1.2).
+*/
+fn kinds(d: Bytes, number: Int, from: Int, end: Int) -> List[Int]! {
+  var out: List[Int] = []
+  var at = from
+  var last = -1
+  while at < end {
+    let size = at + 2 <= end ? d.byte(at + 1) : 0
+    if size < 1 or size > 32 or at + 2 + size > end or d.byte(at) <= last {
+      return Invalid("the kinds in a {kind_text(number)} record are cut short, or out of order")
+    }
+    last = d.byte(at)
+    for i in 0..size * 8 {
+      if d.byte(at + 2 + i / 8) & 128 >> i % 8 != 0 {
+        out.push(last * 256 + i)
+      }
+    }
+    at += 2 + size
+  }
+  out
+}
+
+fn bitmap(numbers: List[Int]) -> Bytes {
+  var sorted = numbers
+  sorted.sort()
+  var out: List[Byte] = []
+  var block = -1
+  var size_at = 0
+  for n in sorted {
+    if n >> 8 & 255 != block {
+      block = n >> 8 & 255
+      out.push(block)
+      size_at = out.len()
+      out.push(0)
+    }
+    let place = n & 255
+    while out[size_at] <= place / 8 {
+      out[size_at] += 1
+      out.push(0)
+    }
+    out[size_at + 1 + place / 8] = out[size_at + 1 + place / 8] | 128 >> place % 8
+  }
+  out.to_bytes()
+}
+
+// ================================================================ names of numbers
+
+let CERTIFICATES = ["", "PKIX", "SPKI", "PGP", "IPIX", "ISPKI", "IPGP", "ACPKIX", "IACPKIX"]
+
+fn certificate(n: Int) -> String {
+  match n {
+    253 -> "URI"
+    254 -> "OID"
+    _ -> n > 0 and n < CERTIFICATES.len() ? CERTIFICATES[n] : "{n}"
+  }
+}
+
+// As text, for `number` to check.
+fn certificate_number(text: String) -> String {
+  match text {
+    "URI" -> "253"
+    "OID" -> "254"
+    "" -> ""
+    _ -> match CERTIFICATES.find(text) {
+      some(n) -> "{n}"
+      none -> text
+    }
+  }
+}
+
+let ALGORITHMS = ["", "RSAMD5", "DH", "DSA", "", "RSASHA1", "DSA-NSEC3-SHA1", "RSASHA1-NSEC3-SHA1", "RSASHA256", "", "RSASHA512", "", "ECC-GOST", "ECDSAP256SHA256", "ECDSAP384SHA384", "ED25519", "ED448", "SM2SM3"]
+
+// "ED25519" for 15, and "4660" for one without a name.
+fn algorithm(n: Int) -> String {
+  match n {
+    23 -> "ECC-GOST12"
+    252 -> "INDIRECT"
+    253 -> "PRIVATEDNS"
+    254 -> "PRIVATEOID"
+    _ -> n < ALGORITHMS.len() and ALGORITHMS[n] != "" ? ALGORITHMS[n] : "{n}"
+  }
+}
+
+fn algorithm_number(text: String) -> String {
+  match text {
+    "ECC-GOST12" -> "23"
+    "INDIRECT" -> "252"
+    "PRIVATEDNS" -> "253"
+    "PRIVATEOID" -> "254"
+    "" -> ""
+    _ -> match ALGORITHMS.find(text) {
+      some(n) -> "{n}"
+      none -> text
+    }
+  }
+}

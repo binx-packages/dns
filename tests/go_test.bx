@@ -1,0 +1,149 @@
+/*
+  Go's DNS library as the judge: tools/go wrote the messages, the damaged ones and the
+  lines of zones in tests/data, with what it made of each.
+*/
+
+import fs
+import json
+import messages.message.{Message}
+import texts.showing
+import wire.{reading, spelling, writing}
+import zones.reading as zones
+
+type Good {
+  wire: String
+  plain: String
+  records: List[String]
+}
+
+type Verdict {
+  wire: String
+  good: Bool
+}
+
+type Line {
+  text: String
+  good: Bool
+  wire: String
+}
+
+fn lines(name: String) -> List[String]! {
+  fs.read("tests/data/{name}.jsonl").trim().split("\n")
+}
+
+fn texts_of(m: Message) -> List[String] {
+  var out: List[String] = []
+  for part in [m.answers, m.authority, m.additional] {
+    for r in part {
+      out.push(showing.record_text(r))
+    }
+  }
+  out
+}
+
+fn test_messages_say_the_same() -> ! {
+  var wrong = 0
+  for l in lines("messages") {
+    let g: Good = json.decode(l)
+    let wire = spelling.hex(g.wire)
+    let m = reading.read(wire, true) catch e {
+      print("{e.message} {g.wire}")
+      wrong += 1
+      continue
+    }
+    let mine = texts_of(m)
+    assert_eq(mine.len(), g.records.len())
+    for i in 0..mine.len() {
+      // dig writes this setting without the quotes that Go gives it.
+      let go = g.records[i].replace("no-default-alpn=\"\"", "no-default-alpn")
+      if mine[i].lower() != go.lower() {
+        print("mine {mine[i]}\ngo   {g.records[i]}")
+        wrong += 1
+      }
+    }
+    if writing.write(m, false).hex() != g.plain {
+      print("plain\n{writing.write(m, false).hex()}\n{g.plain}")
+      wrong += 1
+    }
+    if writing.write(m, true).hex() != g.wire {
+      print("wire\n{writing.write(m, true).hex()}\n{g.wire}")
+      wrong += 1
+    }
+    if wrong > 10 {
+      break
+    }
+  }
+  assert_eq(wrong, 0)
+}
+
+// Records that Go refuses and this package keeps as bytes: a gateway or a network of
+// a sort that nobody knew.
+fn has_kept_bytes(m: Message) -> Bool {
+  for part in [m.answers, m.authority, m.additional] {
+    for r in part {
+      match r.data {
+        Other(n, _) -> {
+          if n == 29 or n == 42 or n == 45 or n == 260 {
+            return true
+          }
+        }
+        _ -> {}
+      }
+    }
+  }
+  false
+}
+
+fn test_damaged_messages() -> ! {
+  var agreed = 0
+  var wrong = 0
+  for l in lines("damaged") {
+    let v: Verdict = json.decode(l)
+    let good = match reading.read(spelling.hex(v.wire)?, false) {
+      ok(m) -> {
+        // What was read can be written, and reads the same again.
+        assert(m == reading.read(writing.write(m, true), true), v.wire)
+        v.good or not has_kept_bytes(m)
+      }
+      err(e) -> {
+        // Go lets a message end before the records that its head counts, an OPT record
+        // stand anywhere, a pointer lead forward, and the salt of an NSEC3PARAM or
+        // the tag of a HIP be longer than its record.
+        let stricter = e.message.contains("cut short") or e.message.contains("OPT") or e.message.contains("lead back") or e.message.contains("NSEC3PARAM") or e.message.contains("HIP")
+        v.good and stricter
+      }
+    }
+    if good == v.good {
+      agreed += 1
+    } else {
+      print(v.wire)
+      wrong += 1
+    }
+  }
+  assert_eq(wrong, 0)
+  assert(agreed > 1000)
+}
+
+fn test_lines_of_zones() -> ! {
+  var wrong = 0
+  for l in lines("zones") {
+    let z: Line = json.decode(l)
+    let made = match zones.read(z.text, zones.ZoneOptions()) {
+      ok(rs) -> rs.len() == 0 ? "" : (writing.write(Message(answers: rs), false) ?? "".to_bytes()).hex()
+      err(e) -> "! {e.message}"
+    }
+    // Go puts zeros where the last fields of these two are missing; BIND refuses them.
+    if z.good and made.contains("needs more fields") and (made.contains("SOA") or made.contains("NSEC3PARAM")) {
+      continue
+    }
+    let mine = made.starts_with("!") or made == "" ? "" : made.slice(24, made.len())
+    if mine != z.wire {
+      print("{z.text}\n  mine {made}\n  go   {z.wire}")
+      wrong += 1
+    }
+    if wrong > 25 {
+      break
+    }
+  }
+  assert_eq(wrong, 0)
+}

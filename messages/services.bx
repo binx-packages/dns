@@ -1,0 +1,188 @@
+/*
+  services: what SVCB and HTTPS records say (RFC 9460): where a service is, and what a
+  client should know before it connects.
+*/
+
+import ip
+
+// The numbers of the settings that have a name.
+let MANDATORY = 0
+let ALPN = 1
+let NO_DEFAULT_ALPN = 2
+let PORT = 3
+let IPV4 = 4
+let ECH = 5
+let IPV6 = 6
+let DOH_PATH = 7
+
+type Param {
+  key: Int
+  value: Bytes
+}
+
+/*
+  dns.service(1, ".").alpn(["h3", "h2"]).port(8443)
+
+  Priority 0 is an alias: the service is at `target`, and nothing else is said.
+*/
+type Service {
+  priority: Int
+  // "." is the record's own name.
+  target: String
+  // By key, the lowest first.
+  params: List[Param] = []
+
+  // ================================================================ reading
+
+  fn param(self, key: Int) -> Bytes? {
+    for p in self.params {
+      if p.key == key {
+        return p.value
+      }
+    }
+    none
+  }
+
+  // The protocols: ["h3", "h2"].
+  fn protocols(self) -> List[String] {
+    var out: List[String] = []
+    match self.param(ALPN) {
+      some(b) -> {
+        var at = 0
+        while at < b.len() {
+          let end = at + 1 + b.byte(at)
+          if end > b.len() {
+            break
+          }
+          out.push(b.slice(at + 1, end).to_string_lossy())
+          at = end
+        }
+      }
+      none -> {}
+    }
+    out
+  }
+
+  fn port_number(self) -> Int? {
+    match self.param(PORT) {
+      some(b) -> b.len() == 2 ? b.uint16_be(0) : none
+      none -> none
+    }
+  }
+
+  // The addresses to try while the real ones are being asked for, IPv4 first.
+  fn hints(self) -> List[String] {
+    var out: List[String] = []
+    for size in [4, 16] {
+      for part in (self.param(size == 4 ? IPV4 : IPV6) ?? "".to_bytes()).records(size) {
+        let address = ip.from_bytes(part) catch _ { continue }
+        out.push(address.text())
+      }
+    }
+    out
+  }
+
+  // The keys to encrypt the first message with.
+  fn ech_config(self) -> Bytes? {
+    self.param(ECH)
+  }
+
+  // DNS over HTTPS: "/dns-query{?dns}".
+  fn doh_path(self) -> String? {
+    match self.param(DOH_PATH) {
+      some(b) -> b.to_string()
+      none -> none
+    }
+  }
+
+  // The keys that a client has to know, or leave the record alone.
+  fn needed(self) -> List[Int] {
+    var out: List[Int] = []
+    for part in (self.param(MANDATORY) ?? "".to_bytes()).records(2) {
+      out.push(part.uint16_be(0))
+    }
+    out
+  }
+
+  // ================================================================ making
+
+  // The same with a setting, in its place.
+  fn with(self, key: Int, value: Bytes) -> Service {
+    var s = self
+    var params: List[Param] = []
+    var placed = false
+    for p in self.params {
+      if p.key >= key and not placed {
+        params.push(Param(key, value))
+        placed = true
+      }
+      if p.key != key {
+        params.push(p)
+      }
+    }
+    if not placed {
+      params.push(Param(key, value))
+    }
+    s.params = params
+    s
+  }
+
+  fn alpn(self, protocols: List[String]) -> Service {
+    var out: List[Byte] = []
+    for p in protocols {
+      out.push(p.len() & 255)
+      out.append(p.to_bytes())
+    }
+    self.with(ALPN, out.to_bytes())
+  }
+
+  fn no_default_alpn(self) -> Service {
+    self.with(NO_DEFAULT_ALPN, "".to_bytes())
+  }
+
+  fn port(self, port: Int) -> Service {
+    let out: List[Byte] = [port >> 8 & 255, port & 255]
+    self.with(PORT, out.to_bytes())
+  }
+
+  // Addresses to try first, of both versions.
+  fn hint(self, addresses: List[String]) -> Service! {
+    var v4: List[Byte] = []
+    var v6: List[Byte] = []
+    for text in addresses {
+      let address = ip.address(text)
+      if address.is_v4() {
+        v4.append(address.bytes())
+      } else {
+        v6.append(address.bytes())
+      }
+    }
+    var s = self
+    if v4.len() > 0 {
+      s = s.with(IPV4, v4.to_bytes())
+    }
+    if v6.len() > 0 {
+      s = s.with(IPV6, v6.to_bytes())
+    }
+    s
+  }
+
+  fn ech(self, config: Bytes) -> Service {
+    self.with(ECH, config)
+  }
+
+  fn path(self, path: String) -> Service {
+    self.with(DOH_PATH, path.to_bytes())
+  }
+
+  fn need(self, keys: List[Int]) -> Service {
+    var sorted = keys
+    sorted.sort()
+    var out: List[Byte] = []
+    for k in sorted {
+      out.push(k >> 8 & 255)
+      out.push(k & 255)
+    }
+    self.with(MANDATORY, out.to_bytes())
+  }
+}

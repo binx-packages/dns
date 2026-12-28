@@ -1,0 +1,561 @@
+/*
+  kinds: the names that DNS gives to its numbers: kinds of records, classes, what a
+  message is for, how it went.
+
+  Each enum has one case for the numbers without a name. Where a number may be one of
+  those, it stands beside the enum (`Question.number`, `Message.code_number`).
+*/
+
+// ================================================================ kinds of records
+
+// The kinds that IANA lists. Its text is what zone files and `dig` write.
+enum Kind {
+  // IPv4 addresses
+  TypeA = "A"
+  // a zone's name servers
+  TypeNS = "NS"
+  TypeMD = "MD"
+  TypeMF = "MF"
+  // another name for the same thing
+  TypeCNAME = "CNAME"
+  // a zone's main record
+  TypeSOA = "SOA"
+  TypeMB = "MB"
+  TypeMG = "MG"
+  TypeMR = "MR"
+  TypeNULL = "NULL"
+  // the name of an address
+  TypePTR = "PTR"
+  TypeHINFO = "HINFO"
+  TypeMINFO = "MINFO"
+  // mail servers
+  TypeMX = "MX"
+  // texts
+  TypeTXT = "TXT"
+  TypeRP = "RP"
+  TypeAFSDB = "AFSDB"
+  TypeX25 = "X25"
+  TypeISDN = "ISDN"
+  TypeRT = "RT"
+  TypeNSAP = "NSAP"
+  TypeNSAPPTR = "NSAP-PTR"
+  TypeSIG = "SIG"
+  TypeKEY = "KEY"
+  TypePX = "PX"
+  TypeGPOS = "GPOS"
+  // IPv6 addresses
+  TypeAAAA = "AAAA"
+  TypeLOC = "LOC"
+  TypeNXT = "NXT"
+  TypeEID = "EID"
+  TypeNIMLOC = "NIMLOC"
+  // where a service is
+  TypeSRV = "SRV"
+  TypeATMA = "ATMA"
+  // rules that make a name of a number
+  TypeNAPTR = "NAPTR"
+  TypeKX = "KX"
+  TypeCERT = "CERT"
+  TypeA6 = "A6"
+  TypeDNAME = "DNAME"
+  TypeSINK = "SINK"
+  TypeOPT = "OPT"
+  TypeAPL = "APL"
+  // the parent's print of a zone's key
+  TypeDS = "DS"
+  TypeSSHFP = "SSHFP"
+  TypeIPSECKEY = "IPSECKEY"
+  // a signature
+  TypeRRSIG = "RRSIG"
+  // what comes next: nothing in between
+  TypeNSEC = "NSEC"
+  // a zone's public keys
+  TypeDNSKEY = "DNSKEY"
+  TypeDHCID = "DHCID"
+  // the same with hashed names
+  TypeNSEC3 = "NSEC3"
+  TypeNSEC3PARAM = "NSEC3PARAM"
+  // the certificate to expect
+  TypeTLSA = "TLSA"
+  TypeSMIMEA = "SMIMEA"
+  TypeHIP = "HIP"
+  TypeNINFO = "NINFO"
+  TypeRKEY = "RKEY"
+  TypeTALINK = "TALINK"
+  TypeCDS = "CDS"
+  TypeCDNSKEY = "CDNSKEY"
+  TypeOPENPGPKEY = "OPENPGPKEY"
+  TypeCSYNC = "CSYNC"
+  TypeZONEMD = "ZONEMD"
+  // how to reach a service
+  TypeSVCB = "SVCB"
+  // how to reach a web site
+  TypeHTTPS = "HTTPS"
+  TypeDSYNC = "DSYNC"
+  TypeHHIT = "HHIT"
+  TypeBRID = "BRID"
+  TypeSPF = "SPF"
+  TypeUINFO = "UINFO"
+  TypeUID = "UID"
+  TypeGID = "GID"
+  TypeUNSPEC = "UNSPEC"
+  TypeNID = "NID"
+  TypeL32 = "L32"
+  TypeL64 = "L64"
+  TypeLP = "LP"
+  TypeEUI48 = "EUI48"
+  TypeEUI64 = "EUI64"
+  TypeNXNAME = "NXNAME"
+  TypeTKEY = "TKEY"
+  TypeTSIG = "TSIG"
+  // what changed in a zone
+  TypeIXFR = "IXFR"
+  // a whole zone
+  TypeAXFR = "AXFR"
+  TypeMAILB = "MAILB"
+  TypeMAILA = "MAILA"
+  // everything a server likes to give
+  TypeANY = "ANY"
+  TypeURI = "URI"
+  // who may issue certificates
+  TypeCAA = "CAA"
+  TypeAVC = "AVC"
+  TypeDOA = "DOA"
+  TypeAMTRELAY = "AMTRELAY"
+  TypeRESINFO = "RESINFO"
+  TypeWALLET = "WALLET"
+  TypeCLA = "CLA"
+  TypeIPN = "IPN"
+  TypeTA = "TA"
+  TypeDLV = "DLV"
+  // one without a name here: its number stands beside it
+  TypeOther = "OTHER"
+
+  // The number that travels: 15 for MX. -1 for TypeOther.
+  fn number(self) -> Int {
+    match self {
+      TypeA -> 1
+      TypeNS -> 2
+      TypeMD -> 3
+      TypeMF -> 4
+      TypeCNAME -> 5
+      TypeSOA -> 6
+      TypeMB -> 7
+      TypeMG -> 8
+      TypeMR -> 9
+      TypeNULL -> 10
+      TypePTR -> 12
+      TypeHINFO -> 13
+      TypeMINFO -> 14
+      TypeMX -> 15
+      TypeTXT -> 16
+      TypeRP -> 17
+      TypeAFSDB -> 18
+      TypeX25 -> 19
+      TypeISDN -> 20
+      TypeRT -> 21
+      TypeNSAP -> 22
+      TypeNSAPPTR -> 23
+      TypeSIG -> 24
+      TypeKEY -> 25
+      TypePX -> 26
+      TypeGPOS -> 27
+      TypeAAAA -> 28
+      TypeLOC -> 29
+      TypeNXT -> 30
+      TypeEID -> 31
+      TypeNIMLOC -> 32
+      TypeSRV -> 33
+      TypeATMA -> 34
+      TypeNAPTR -> 35
+      TypeKX -> 36
+      TypeCERT -> 37
+      TypeA6 -> 38
+      TypeDNAME -> 39
+      TypeSINK -> 40
+      TypeOPT -> 41
+      TypeAPL -> 42
+      TypeDS -> 43
+      TypeSSHFP -> 44
+      TypeIPSECKEY -> 45
+      TypeRRSIG -> 46
+      TypeNSEC -> 47
+      TypeDNSKEY -> 48
+      TypeDHCID -> 49
+      TypeNSEC3 -> 50
+      TypeNSEC3PARAM -> 51
+      TypeTLSA -> 52
+      TypeSMIMEA -> 53
+      TypeHIP -> 55
+      TypeNINFO -> 56
+      TypeRKEY -> 57
+      TypeTALINK -> 58
+      TypeCDS -> 59
+      TypeCDNSKEY -> 60
+      TypeOPENPGPKEY -> 61
+      TypeCSYNC -> 62
+      TypeZONEMD -> 63
+      TypeSVCB -> 64
+      TypeHTTPS -> 65
+      TypeDSYNC -> 66
+      TypeHHIT -> 67
+      TypeBRID -> 68
+      TypeSPF -> 99
+      TypeUINFO -> 100
+      TypeUID -> 101
+      TypeGID -> 102
+      TypeUNSPEC -> 103
+      TypeNID -> 104
+      TypeL32 -> 105
+      TypeL64 -> 106
+      TypeLP -> 107
+      TypeEUI48 -> 108
+      TypeEUI64 -> 109
+      TypeNXNAME -> 128
+      TypeTKEY -> 249
+      TypeTSIG -> 250
+      TypeIXFR -> 251
+      TypeAXFR -> 252
+      TypeMAILB -> 253
+      TypeMAILA -> 254
+      TypeANY -> 255
+      TypeURI -> 256
+      TypeCAA -> 257
+      TypeAVC -> 258
+      TypeDOA -> 259
+      TypeAMTRELAY -> 260
+      TypeRESINFO -> 261
+      TypeWALLET -> 262
+      TypeCLA -> 263
+      TypeIPN -> 264
+      TypeTA -> 32768
+      TypeDLV -> 32769
+      TypeOther -> -1
+    }
+  }
+
+  // Which it is, of a number.
+  fn of(number: Int) -> Kind {
+    match number {
+      1 -> TypeA
+      2 -> TypeNS
+      3 -> TypeMD
+      4 -> TypeMF
+      5 -> TypeCNAME
+      6 -> TypeSOA
+      7 -> TypeMB
+      8 -> TypeMG
+      9 -> TypeMR
+      10 -> TypeNULL
+      12 -> TypePTR
+      13 -> TypeHINFO
+      14 -> TypeMINFO
+      15 -> TypeMX
+      16 -> TypeTXT
+      17 -> TypeRP
+      18 -> TypeAFSDB
+      19 -> TypeX25
+      20 -> TypeISDN
+      21 -> TypeRT
+      22 -> TypeNSAP
+      23 -> TypeNSAPPTR
+      24 -> TypeSIG
+      25 -> TypeKEY
+      26 -> TypePX
+      27 -> TypeGPOS
+      28 -> TypeAAAA
+      29 -> TypeLOC
+      30 -> TypeNXT
+      31 -> TypeEID
+      32 -> TypeNIMLOC
+      33 -> TypeSRV
+      34 -> TypeATMA
+      35 -> TypeNAPTR
+      36 -> TypeKX
+      37 -> TypeCERT
+      38 -> TypeA6
+      39 -> TypeDNAME
+      40 -> TypeSINK
+      41 -> TypeOPT
+      42 -> TypeAPL
+      43 -> TypeDS
+      44 -> TypeSSHFP
+      45 -> TypeIPSECKEY
+      46 -> TypeRRSIG
+      47 -> TypeNSEC
+      48 -> TypeDNSKEY
+      49 -> TypeDHCID
+      50 -> TypeNSEC3
+      51 -> TypeNSEC3PARAM
+      52 -> TypeTLSA
+      53 -> TypeSMIMEA
+      55 -> TypeHIP
+      56 -> TypeNINFO
+      57 -> TypeRKEY
+      58 -> TypeTALINK
+      59 -> TypeCDS
+      60 -> TypeCDNSKEY
+      61 -> TypeOPENPGPKEY
+      62 -> TypeCSYNC
+      63 -> TypeZONEMD
+      64 -> TypeSVCB
+      65 -> TypeHTTPS
+      66 -> TypeDSYNC
+      67 -> TypeHHIT
+      68 -> TypeBRID
+      99 -> TypeSPF
+      100 -> TypeUINFO
+      101 -> TypeUID
+      102 -> TypeGID
+      103 -> TypeUNSPEC
+      104 -> TypeNID
+      105 -> TypeL32
+      106 -> TypeL64
+      107 -> TypeLP
+      108 -> TypeEUI48
+      109 -> TypeEUI64
+      128 -> TypeNXNAME
+      249 -> TypeTKEY
+      250 -> TypeTSIG
+      251 -> TypeIXFR
+      252 -> TypeAXFR
+      253 -> TypeMAILB
+      254 -> TypeMAILA
+      255 -> TypeANY
+      256 -> TypeURI
+      257 -> TypeCAA
+      258 -> TypeAVC
+      259 -> TypeDOA
+      260 -> TypeAMTRELAY
+      261 -> TypeRESINFO
+      262 -> TypeWALLET
+      263 -> TypeCLA
+      264 -> TypeIPN
+      32768 -> TypeTA
+      32769 -> TypeDLV
+      _ -> TypeOther
+    }
+  }
+}
+
+// "MX", or "TYPE4660" for one without a name (RFC 3597).
+fn kind_text(number: Int) -> String {
+  let kind = Kind.of(number)
+  kind == TypeOther ? "TYPE{number}" : kind.text()
+}
+
+// The number of "MX", "mx" or "TYPE15"; -1 when it's none.
+fn kind_number(text: String) -> Int {
+  let name = text.upper()
+  let known = Kind.from(name) catch _ { TypeOther }
+  known == TypeOther ? numbered(name, "TYPE") : known.number()
+}
+
+// The number after TYPE or CLASS, 0 to 65535; -1 when it isn't written so.
+private fn numbered(name: String, before: String) -> Int {
+  if not name.starts_with(before) or name.len() == before.len() or name.len() > before.len() + 5 {
+    return -1
+  }
+  for i in before.len()..name.len() {
+    if name.byte(i) < 48 or name.byte(i) > 57 {
+      return -1
+    }
+  }
+  let n = name.slice(before.len(), name.len()).to_int() ?? -1
+  n > 65535 ? -1 : n
+}
+
+// ================================================================ classes
+
+// Nearly always ClassIN, the internet.
+enum Class {
+  // the internet
+  ClassIN = "IN"
+  // questions about the server itself: `version.bind`
+  ClassCH = "CH"
+  ClassHS = "HS"
+  // only in updates
+  ClassNONE = "NONE"
+  // only in questions and updates
+  ClassANY = "ANY"
+  // a number without a name here
+  ClassOther = "OTHER"
+
+  // The number that travels, -1 for ClassOther.
+  fn number(self) -> Int {
+    match self {
+      ClassIN -> 1
+      ClassCH -> 3
+      ClassHS -> 4
+      ClassNONE -> 254
+      ClassANY -> 255
+      ClassOther -> -1
+    }
+  }
+
+  // Which it is, of a number.
+  fn of(number: Int) -> Class {
+    match number {
+      1 -> ClassIN
+      3 -> ClassCH
+      4 -> ClassHS
+      254 -> ClassNONE
+      255 -> ClassANY
+      _ -> ClassOther
+    }
+  }
+}
+
+// "IN", or "CLASS4660" for one without a name.
+fn class_text(number: Int) -> String {
+  let class = Class.of(number)
+  class == ClassOther ? "CLASS{number}" : class.text()
+}
+
+// The number of "IN", "in" or "CLASS1"; -1 when it's none.
+fn class_number(text: String) -> Int {
+  let name = text.upper()
+  let known = Class.from(name) catch _ { ClassOther }
+  known == ClassOther ? numbered(name, "CLASS") : known.number()
+}
+
+// ================================================================ what a message is for
+
+// DNS calls it the opcode.
+enum Purpose {
+  // a question
+  Query = "QUERY"
+  // nobody uses it any more
+  InverseQuery = "IQUERY"
+  Status = "STATUS"
+  // "this zone changed": from its main server to the others
+  Notify = "NOTIFY"
+  // a change to a zone
+  Update = "UPDATE"
+  // RFC 8490
+  Stateful = "DSO"
+  // a number without a name here
+  OtherPurpose = "OTHER"
+
+  // The number that travels, -1 for OtherPurpose.
+  fn number(self) -> Int {
+    match self {
+      Query -> 0
+      InverseQuery -> 1
+      Status -> 2
+      Notify -> 4
+      Update -> 5
+      Stateful -> 6
+      OtherPurpose -> -1
+    }
+  }
+
+  // Which it is, of a number.
+  fn of(number: Int) -> Purpose {
+    match number {
+      0 -> Query
+      1 -> InverseQuery
+      2 -> Status
+      4 -> Notify
+      5 -> Update
+      6 -> Stateful
+      _ -> OtherPurpose
+    }
+  }
+}
+
+// ================================================================ how it went
+
+// DNS calls it the rcode.
+enum Code {
+  // it went well; there may still be no record of that kind
+  NoError = "NOERROR"
+  // the server couldn't read the question
+  FormErr = "FORMERR"
+  // the server failed, or a signature is wrong
+  ServFail = "SERVFAIL"
+  // there's no such name
+  NXDomain = "NXDOMAIN"
+  // the server doesn't do that
+  NotImp = "NOTIMP"
+  // the server doesn't want to
+  Refused = "REFUSED"
+  // an update: a name is there and shouldn't be
+  YXDomain = "YXDOMAIN"
+  // an update: a record is there and shouldn't be
+  YXRRSet = "YXRRSET"
+  // an update: a record isn't there and should be
+  NXRRSet = "NXRRSET"
+  // it isn't the server's zone, or the signature is wrong
+  NotAuth = "NOTAUTH"
+  // an update: a name isn't in the zone
+  NotZone = "NOTZONE"
+  DsoTypeNI = "DSOTYPENI"
+  // a version of EDNS that the server doesn't know; in a TSIG record, a wrong signature
+  BadVers = "BADVERS"
+  // a key that the server doesn't have
+  BadKey = "BADKEY"
+  // signed too long ago, or a clock is wrong
+  BadTime = "BADTIME"
+  BadMode = "BADMODE"
+  BadName = "BADNAME"
+  BadAlg = "BADALG"
+  BadTrunc = "BADTRUNC"
+  BadCookie = "BADCOOKIE"
+  // a number without a name here
+  OtherCode = "OTHER"
+
+  // The number that travels, -1 for OtherCode.
+  fn number(self) -> Int {
+    match self {
+      NoError -> 0
+      FormErr -> 1
+      ServFail -> 2
+      NXDomain -> 3
+      NotImp -> 4
+      Refused -> 5
+      YXDomain -> 6
+      YXRRSet -> 7
+      NXRRSet -> 8
+      NotAuth -> 9
+      NotZone -> 10
+      DsoTypeNI -> 11
+      BadVers -> 16
+      BadKey -> 17
+      BadTime -> 18
+      BadMode -> 19
+      BadName -> 20
+      BadAlg -> 21
+      BadTrunc -> 22
+      BadCookie -> 23
+      OtherCode -> -1
+    }
+  }
+
+  // Which it is, of a number.
+  fn of(number: Int) -> Code {
+    match number {
+      0 -> NoError
+      1 -> FormErr
+      2 -> ServFail
+      3 -> NXDomain
+      4 -> NotImp
+      5 -> Refused
+      6 -> YXDomain
+      7 -> YXRRSet
+      8 -> NXRRSet
+      9 -> NotAuth
+      10 -> NotZone
+      11 -> DsoTypeNI
+      16 -> BadVers
+      17 -> BadKey
+      18 -> BadTime
+      19 -> BadMode
+      20 -> BadName
+      21 -> BadAlg
+      22 -> BadTrunc
+      23 -> BadCookie
+      _ -> OtherCode
+    }
+  }
+}

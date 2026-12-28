@@ -1,0 +1,37 @@
+/*
+  sign: signs montreal.zone (DNSSEC), and checks one of the signatures.
+
+    binx run sign.bx
+*/
+
+import dns
+import fs
+import time
+
+fn main() -> ! {
+  let zone = dns.read_zone(fs.read("montreal.zone")?)
+  let key = dns.new_key(zone.origin, dns.EcdsaP256, dns.SignsZone)
+  zone.sign([key], dns.SignOptions(days: 14, nsec3: true))
+
+  // Keep these two in files: `dns.read_key(public, private)` reads them again.
+  let public = key.record(3600).text()
+  let private_text = key.private_text()
+  print("The key {key.tag()}: {public.len()} and {private_text.len()} bytes to keep")
+
+  // What the zone above has to have.
+  print(key.ds(dns.Sha256, 3600)?.text())
+
+  let addresses = zone.find("www.cafe-montreal.example", dns.TypeA)
+  for signature in zone.find("www.cafe-montreal.example", dns.TypeRRSIG) {
+    match signature.data {
+      RRSIG(says) -> {
+        if says.covered() == dns.TypeA {
+          dns.check_signature(signature, key.record(3600), addresses, time.now().unix())?
+          print("The address of www is signed.")
+        }
+      }
+      _ -> {}
+    }
+  }
+  fs.write("signed.zone", zone.text())
+}

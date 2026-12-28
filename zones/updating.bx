@@ -1,0 +1,229 @@
+/*
+  updating: changes of a zone that a message asks for (RFC 2136): the message, made one
+  step at a time, and what a server does with it.
+*/
+
+import messages.data.{Data}
+import messages.domains
+import messages.kinds.{Class, Code, Kind}
+import messages.message.{Message, Question, Record}
+import messages.preparing
+import zones.zone.{Zone}
+
+/*
+  An update to send, in steps:
+
+    dns.update("example.com.")
+      .if_missing("new.example.com.")
+      .add(Record("new.example.com.", dns.A("192.0.2.9")))
+
+  Nothing is changed unless every `if_` holds. Send `message()` with `Client.send`, and
+  look at its code.
+*/
+type ZoneUpdate {
+  zone: String
+  private conditions: List[Record] = []
+  private changes: List[Record] = []
+
+  // ================================================================ conditions
+
+  // Only if the name has any record.
+  fn if_name(self, name: String) -> ZoneUpdate {
+    self.when(name, kinds.ClassANY, data.Empty(255))
+  }
+
+  // Only if the name has no record at all.
+  fn if_missing(self, name: String) -> ZoneUpdate {
+    self.when(name, kinds.ClassNONE, data.Empty(255))
+  }
+
+  // Only if the name has a record of that kind.
+  fn if_kind(self, name: String, kind: Kind) -> ZoneUpdate {
+    self.when(name, kinds.ClassANY, data.Empty(kind.number()))
+  }
+
+  // Only if the name has none of that kind.
+  fn if_missing_kind(self, name: String, kind: Kind) -> ZoneUpdate {
+    self.when(name, kinds.ClassNONE, data.Empty(kind.number()))
+  }
+
+  // Only if the name has exactly these records of their kind. Their times to live
+  // don't matter.
+  fn if_records(self, records: List[Record]) -> ZoneUpdate {
+    var u = self
+    for r in records {
+      u.conditions.push(Record(r.name, r.data, 0, r.class, r.class_number))
+    }
+    u
+  }
+
+  private fn when(self, name: String, class: Class, empty: Data) -> ZoneUpdate {
+    var u = self
+    u.conditions.push(Record(name, empty, 0, class))
+    u
+  }
+
+  // ================================================================ changes
+
+  fn add(self, record: Record) -> ZoneUpdate {
+    var u = self
+    u.changes.push(record)
+    u
+  }
+
+  // Takes one record out.
+  fn remove(self, record: Record) -> ZoneUpdate {
+    self.push(record.name, kinds.ClassNONE, record.data)
+  }
+
+  // Takes the records of a kind out.
+  fn remove_kind(self, name: String, kind: Kind) -> ZoneUpdate {
+    self.push(name, kinds.ClassANY, data.Empty(kind.number()))
+  }
+
+  // Takes everything out that the name has.
+  fn remove_name(self, name: String) -> ZoneUpdate {
+    self.push(name, kinds.ClassANY, data.Empty(255))
+  }
+
+  private fn push(self, name: String, class: Class, what: Data) -> ZoneUpdate {
+    var u = self
+    u.changes.push(Record(name, what, 0, class))
+    u
+  }
+
+  // The message to send.
+  fn message(self) -> Message! {
+    Message(
+      id: preparing.new_id(),
+      purpose: kinds.Update,
+      questions: [Question(domains.full(self.zone)?, kinds.TypeSOA)],
+      answers: self.conditions,
+      authority: self.changes,
+    )
+  }
+}
+
+fn update(zone: String) -> ZoneUpdate {
+  ZoneUpdate(zone)
+}
+
+// ================================================================ a server's side
+
+extend Zone {
+  /*
+    Does what an update asks for, and answers it. Who may ask is the server's to check
+    first: `Request.key` says whose signature the message has.
+  */
+  fn update(self, m: Message) -> Message {
+    let code = self.updated(m) catch _ {
+      return m.reply(kinds.Refused)
+    }
+    m.reply(code)
+  }
+
+  private fn updated(self, m: Message) -> Code! {
+    if m.questions.len() != 1 or m.questions[0].kind != kinds.TypeSOA {
+      return kinds.FormErr
+    }
+    if not domains.same(m.questions[0].name, self.origin) {
+      return kinds.NotAuth
+    }
+    let failed = self.fails(m.answers)
+    if failed != kinds.NoError {
+      return failed
+    }
+    var removed: List[Record] = []
+    var added: List[Record] = []
+    for r in m.authority {
+      if not domains.is_under(r.name, self.origin) {
+        return kinds.NotZone
+      }
+      let number = r.data.number()
+      let is_apex = domains.same(r.name, self.origin)
+      match r.class_value() {
+        1 -> {
+          let is_empty = match r.data {
+            Empty(_) -> true
+            _ -> false
+          }
+          if number == 255 or number >= 249 and number <= 254 or is_empty {
+            return kinds.FormErr
+          }
+          added.push(r)
+        }
+        255 -> {
+          for old in self.at(r.name) {
+            let n = old.data.number()
+            // The zone keeps its SOA and its servers (3.4.2.3).
+            let stays = is_apex and (n == 6 or n == 2)
+            if (number == 255 or n == number) and not stays {
+              removed.push(old)
+            }
+          }
+        }
+        254 -> {
+          let is_last_server = number == 2 and is_apex and self.find(r.name, kinds.TypeNS).len() == 1
+          if number != 6 and not is_last_server {
+            removed.push(r)
+          }
+        }
+        _ -> return kinds.FormErr
+      }
+    }
+    if removed.len() + added.len() > 0 {
+      self.change(removed, added)?
+    }
+    kinds.NoError
+  }
+
+  // The code of the first condition that doesn't hold (RFC 2136, 3.2).
+  private fn fails(self, conditions: List[Record]) -> Code {
+    var wanted: List[Record] = []
+    for c in conditions {
+      if not domains.is_under(c.name, self.origin) {
+        return kinds.NotZone
+      }
+      let number = c.data.number()
+      let there = self.at(c.name)
+      let some_kind = zone.of_kind(there, number).len() > 0
+      match c.class_value() {
+        255 -> {
+          if number == 255 and there.len() == 0 {
+            return kinds.NXDomain
+          }
+          if number != 255 and not some_kind {
+            return kinds.NXRRSet
+          }
+        }
+        254 -> {
+          if number == 255 and there.len() > 0 {
+            return kinds.YXDomain
+          }
+          if number != 255 and some_kind {
+            return kinds.YXRRSet
+          }
+        }
+        1 -> wanted.push(c)
+        _ -> return kinds.FormErr
+      }
+    }
+    var asked: Map[String, Int] = {}
+    for w in wanted {
+      let set = "{w.name.lower()} {w.data.number()}"
+      asked[set] = (asked[set] ?? 0) + 1
+    }
+    for w in wanted {
+      let number = w.data.number()
+      let there = zone.of_kind(self.at(w.name), number)
+      var has = false
+      for r in there {
+        has = has or r.data == w.data
+      }
+      if not has or there.len() != (asked["{w.name.lower()} {number}"] ?? 0) {
+        return kinds.NXRRSet
+      }
+    }
+    kinds.NoError
+  }
+}

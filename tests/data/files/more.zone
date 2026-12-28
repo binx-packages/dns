@@ -1,0 +1,4 @@
+inner	A	192.0.2.20
+$ORIGIN elsewhere.example.test.
+	A	192.0.2.21
+other	TXT	"included"

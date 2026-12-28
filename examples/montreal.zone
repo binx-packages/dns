@@ -1,0 +1,18 @@
+$ORIGIN cafe-montreal.example.
+$TTL 3600
+; A café with two shops, a web site and its mail.
+@          IN SOA   ns1 hostmaster 2026122801 7200 3600 1209600 300
+           IN NS    ns1
+           IN NS    ns2
+           IN MX    10 mail
+           IN TXT   "v=spf1 mx -all"
+           IN CAA   0 issue "letsencrypt.org"
+ns1        IN A     192.0.2.1
+ns2        IN A     198.51.100.1
+mail       IN A     192.0.2.25
+www        IN A     192.0.2.80
+           IN AAAA  2001:db8::80
+shop       IN CNAME www
+*.plateau  IN A     192.0.2.81
+_imaps._tcp IN SRV  0 1 993 mail
+@          IN HTTPS 1 . alpn=h2 ipv4hint=192.0.2.80

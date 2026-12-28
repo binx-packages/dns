@@ -1,0 +1,133 @@
+/*
+  scanning: a zone file cut into its words. Each entry is one line, or more of them
+  between ( and ).
+*/
+
+// What `next` leaves in the first places of its list; the words come after them, two
+// numbers each: where it starts, and where it ends times 2, plus 1 in quotes.
+let AT = 0
+let LINE = 1
+let STATE = 2
+let NEXT_LINE = 3
+let FIRST = 4
+
+// In STATE.
+let WORDS = 0
+let INDENTED = 1
+let OPEN_QUOTE = 2
+let OPEN_PARENTHESIS = 3
+let CLOSED_TWICE = 4
+
+/*
+  The next entry, from the place AT and the line NEXT_LINE on: its words, INDENTED when
+  it starts with a space (it has the name of the entry before), or what is wrong. LINE
+  is the line where it starts. No words: the text is over.
+*/
+fn next(before: List[Int], text: String) -> List[Int] {
+  var marks = before
+  let size = text.len()
+  var at = marks[AT]
+  var line = marks[NEXT_LINE]
+  marks.truncate(FIRST)
+  marks[STATE] = WORDS
+  var depth = 0
+  var fresh = true
+  while at < size {
+    let b = text.byte(at)
+    if b == 10 {
+      line += 1
+      at += 1
+      if depth == 0 {
+        if marks.len() > FIRST {
+          break
+        }
+        marks[STATE] = WORDS
+        fresh = true
+      }
+      continue
+    }
+    if b == 32 or b == 9 or b == 13 {
+      if fresh and b != 13 {
+        marks[STATE] = INDENTED
+      }
+      fresh = false
+      at += 1
+      continue
+    }
+    fresh = false
+    if b == 59 {
+      while at < size and text.byte(at) != 10 {
+        at += 1
+      }
+      continue
+    }
+    if b == 40 {
+      depth += 1
+      at += 1
+      continue
+    }
+    if b == 41 {
+      depth -= 1
+      at += 1
+      if depth < 0 {
+        marks[LINE] = line
+        marks[STATE] = CLOSED_TWICE
+        return marks
+      }
+      continue
+    }
+    if marks.len() == FIRST {
+      marks[LINE] = line
+    }
+    if b == 34 {
+      let start = at + 1
+      at += 1
+      while at < size and text.byte(at) != 34 {
+        if text.byte(at) == 10 {
+          line += 1
+        }
+        at += text.byte(at) == 92 ? 2 : 1
+      }
+      if at >= size {
+        marks[STATE] = OPEN_QUOTE
+        return marks
+      }
+      marks.push(start)
+      marks.push(at * 2 + 1)
+      at += 1
+      continue
+    }
+    let start = at
+    while at < size {
+      let c = text.byte(at)
+      if c <= 32 or c == 59 or c == 40 or c == 41 or c == 34 {
+        break
+      }
+      at += c == 92 ? 2 : 1
+      // key="a value": the quotes belong to the word.
+      if at < size and text.byte(at) == 34 and c == 61 {
+        at += 1
+        while at < size and text.byte(at) != 34 {
+          at += text.byte(at) == 92 ? 2 : 1
+        }
+        at += 1
+      }
+    }
+    if at > size {
+      marks[STATE] = OPEN_QUOTE
+      return marks
+    }
+    marks.push(start)
+    marks.push(at * 2)
+    if at == start {
+      // Another control character: a word of its own, which nothing takes.
+      at += 1
+    }
+  }
+  if depth > 0 {
+    marks[STATE] = OPEN_PARENTHESIS
+  }
+  marks[AT] = at
+  marks[NEXT_LINE] = line
+  marks
+}

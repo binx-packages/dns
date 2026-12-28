@@ -1,0 +1,23 @@
+/*
+  server: a name server for the zone in montreal.zone, over UDP and TCP. Another server
+  that has the key may copy the zone, and a program that has it may change it.
+
+    binx run server.bx
+    dig @127.0.0.1 -p 5300 www.cafe-montreal.example
+*/
+
+import dns
+import fs
+
+fn main() -> ! {
+  let zone = dns.read_zone(fs.read("montreal.zone")?)
+  let key = dns.key("transfer.cafe-montreal.example", "bW9udHJlYWwgYW5kIHF1ZWJlYyBjaXR5", dns.HmacSha256)
+
+  var names = dns.authority([zone])
+  names.transfer_keys = [key.name]
+  names.update_keys = [key.name]
+
+  let running = dns.serve(dns.Server(address: "127.0.0.1", port: 5300, keys: [key]), names.answer)
+  print("{zone.origin} with {zone.records().len()} records, on port {running.port}")
+  running.wait()
+}

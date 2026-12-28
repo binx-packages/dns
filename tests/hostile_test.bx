@@ -1,0 +1,322 @@
+/*
+  What strangers send to do harm: each must end quickly and with little memory, whether
+  it is refused or read. Every case runs in a process of its own with a memory limit.
+*/
+
+import crypto
+import dns
+import fs
+import json
+import process
+import shared
+import time
+import wire.spelling
+
+// Runs `work`, which may use so much memory (as "64 MB") and so many milliseconds.
+fn within(name: String, memory: String, ms: Int, work: fn()) {
+  let before = time.now_ms()
+  let p = spawn limited(memory, work)
+  match p.wait() {
+    Finished -> {}
+    Stopped(why) -> assert(false, "{name}: {why}")
+    Crashed(why) -> assert(false, "{name}: {why}")
+  }
+  let took = time.now_ms() - before
+  assert(took < ms, "{name}: {took} ms")
+}
+
+fn limited(memory: String, work: fn()) {
+  process.limit_memory(memory)
+  work()
+}
+
+fn failure[T](answer: T!) -> String {
+  match answer {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+fn two(n: Int) -> Bytes {
+  raw([n >> 8 & 255, n & 255])
+}
+
+fn raw(numbers: List[Int]) -> Bytes {
+  Bytes.from_list(numbers) ?? "".to_bytes()
+}
+
+// The start of a message that says how many records it has.
+fn head(questions: Int, answers: Int, authority: Int, additional: Int) -> List[Byte] {
+  var out: List[Byte] = [0, 1, 128, 0]
+  for n in [questions, answers, authority, additional] {
+    out.append(two(n))
+  }
+  out
+}
+
+// ================================================================ messages
+
+fn test_names_that_point_at_each_other() {
+  // To itself, to each other, forward, to the head, and out of the message.
+  for places in [[12], [14, 12], [14], [5000], [16, 12, 14], [13]] {
+    var m = head(places.len(), 0, 0, 0)
+    for p in places {
+      m.append(raw([192 | p >> 8, p & 255, 0, 1, 0, 1]))
+    }
+    assert(failure(dns.read(m.to_bytes())) != "", "{places.len()} names, {places[0]}")
+  }
+
+  // Two names that wait for each other, in a message that is full of them.
+  var m = head(0, 5000, 0, 0)
+  while m.len() < 65_000 {
+    let at = m.len()
+    m.append(raw([192 | (at + 12) >> 8 & 63, at + 12 & 255, 0, 2, 0, 1, 0, 0, 0, 1, 0, 2, 192 | at >> 8 & 63, at & 255]))
+  }
+  let bytes = m.to_bytes()
+  within("pointers in a circle", "8 MB", 200, fn() {
+    assert(failure(dns.read(bytes)) != "")
+  })
+}
+
+fn test_a_ladder_of_pointers() {
+  // Each name is one letter and a pointer to the one before: read naively, that is work
+  // of the square of the message's size.
+  var m = head(0, 5000, 0, 0)
+  m.append(raw([1, 97, 0, 0, 2, 0, 1, 0, 0, 0, 1, 0, 2, 192, 12]))
+  var last = 12
+  var count = 1
+  while m.len() < 16_300 {
+    let at = m.len()
+    m.append(raw([1, 97, 192 | last >> 8, last & 255, 0, 2, 0, 1, 0, 0, 0, 1, 0, 2, 192, 12]))
+    last = at
+    count += 1
+  }
+  m[6] = count >> 8
+  m[7] = count & 255
+  let bytes = m.to_bytes()
+  within("a ladder", "16 MB", 300, fn() {
+    // The names get longer than 255 bytes.
+    assert(failure(dns.read(bytes)) != "")
+  })
+
+  // As long as names may be, as often as a message has room for.
+  var long = head(0, 0, 0, 0)
+  for _ in 0..127 {
+    long.append(raw([1, 97]))
+  }
+  long.append(raw([0, 0, 1, 0, 1]))
+  long[5] = 1
+  count = 0
+  while long.len() < 65_500 {
+    long.append(raw([192, 12, 0, 2, 0, 1, 0, 0, 0, 1, 0, 2, 192, 12]))
+    count += 1
+  }
+  long[6] = count >> 8
+  long[7] = count & 255
+  let longest = long.to_bytes()
+  within("the longest names", "32 MB", 500, fn() {
+    let read = dns.read(longest) catch e {
+      panic(e.message)
+    }
+    assert(read.answers.len() > 4600)
+    // And back: the pointers are found again.
+    let again = read.write() catch e {
+      panic(e.message)
+    }
+    assert_eq(again.len(), longest.len())
+  })
+}
+
+fn test_a_message_that_says_it_holds_65535_records() {
+  for start in [head(0, 65535, 0, 0), head(65535, 65535, 65535, 65535), head(0, 0, 0, 65535), head(65535, 0, 0, 0)] {
+    let bytes = start.to_bytes()
+    within("numbers without records", "4 MB", 100, fn() {
+      assert(failure(dns.read(bytes)) != "")
+      assert(failure(dns.read(bytes + raw([0, 0, 1, 0, 1]))) != "")
+    })
+  }
+
+  // Data that says it is longer than the message.
+  let bytes = (head(0, 1, 0, 0).to_bytes() + raw([0, 0, 16, 0, 1, 0, 0, 0, 1, 255, 255, 5]))
+  within("long data", "4 MB", 100, fn() {
+    assert(failure(dns.read(bytes)) != "")
+  })
+}
+
+// ================================================================ random bytes
+
+type Sent {
+  wire: String
+}
+
+// A generator that gives the same numbers for the same seed.
+type Dice {
+  state: Int
+
+  var fn roll(self) {
+    self.state = (self.state * 1103515245 + 12345) & 0x7fffffff
+  }
+}
+
+// `binx test --seed` starts each run elsewhere; the failure says the number.
+fn test_random_changes() -> ! {
+  let seed = crypto.random_bytes(4).uint32_be(0)
+  let zone = dns.read_zone("$ORIGIN a.test.\n$TTL 9\n@ SOA a b 1 2 3 4 5\n@ NS a\n@ MX 5 a\n@ TXT x \"y z\"\nw CNAME a\ns SRV 1 2 3 a\nh HTTPS 1 . alpn=h2 port=5\nl LOC 45 30 0 N 73 34 0 W 30m\nc CAA 0 issue \"x\"\n")
+  let key = dns.new_key("a.test", dns.Ed25519, dns.SignsZone)
+  zone.sign([key], dns.SignOptions(nsec3: true))
+  var m = dns.Message(answers: zone.records(), edns: dns.Edns(options: []).with_subnet("192.0.2.0/24")?)
+  m.response = true
+  // This one, and those of Go's library, with every kind of record.
+  var good = [m.write()?]
+  for l in fs.read("tests/data/messages.jsonl")?.trim().split("\n") {
+    let sent: Sent = json.decode(l)
+    good.push(spelling.hex(sent.wire))
+  }
+  var dice = Dice(seed)
+  for round in 0..30_000 {
+    var bytes = good[round % 3 == 0 ? 0 : round % good.len()].to_list()
+    for _ in 0..1 + round % 5 {
+      dice.roll()
+      let at = (dice.state >> 8) % bytes.len()
+      dice.roll()
+      bytes[at] = dice.state >> 12 & 255
+    }
+    dice.roll()
+    if round % 7 == 0 {
+      bytes.truncate((dice.state >> 8) % bytes.len())
+    }
+    match dns.read(bytes.to_bytes()) {
+      // What can be read can be shown, and written.
+      ok(read) -> {
+        assert(read.text().len() > 0)
+        match read.write() {
+          ok(w) -> {
+            let again = dns.read(w) catch e {
+              panic("seed {seed}, round {round}: {e.message}\n{bytes.to_bytes().hex()}")
+            }
+            assert(again.write()? == w, "seed {seed}, round {round}")
+          }
+          err(e) -> assert(false, "seed {seed}, round {round}: {e.message}")
+        }
+      }
+      err(_) -> {}
+    }
+  }
+}
+
+fn test_random_changes_of_a_file() -> ! {
+  let seed = crypto.random_bytes(4).uint32_be(0)
+  let good = fs.read("tests/data/plain.zone")
+  let odd = " \n\t;()\"\\$@*.#-0129aZ%\{\}".to_bytes()
+  var dice = Dice(seed)
+  for round in 0..3000 {
+    var bytes = good.to_bytes().to_list()
+    for _ in 0..1 + round % 4 {
+      dice.roll()
+      let at = (dice.state >> 8) % bytes.len()
+      dice.roll()
+      bytes[at] = odd.byte((dice.state >> 8) % odd.len())
+    }
+    let text = bytes.to_bytes().to_string_lossy()
+    let first = dns.read_records(text, dns.ZoneOptions()) catch _ {
+      continue
+    }
+    // What was read is written, and read the same again.
+    var lines: List[String] = []
+    for r in first {
+      lines.push(r.text())
+    }
+    let again = dns.read_records(lines.join("\n"), dns.ZoneOptions()) catch e {
+      panic("seed {seed}, round {round}: {e.message}")
+    }
+    for i in 0..first.len() {
+      assert(again[i] == first[i], "seed {seed}, round {round}: {first[i].text()}, and then {again[i].text()}")
+    }
+  }
+}
+
+// ================================================================ chains of aliases
+
+fn test_aliases_without_an_end() -> ! {
+  // Each answer leads to a name that nobody heard of before.
+  let asked = shared.number(0)
+  let s = dns.serve(
+    dns.Server(address: "127.0.0.1", port: -1),
+    fn(r: dns.Request) -> dns.Message! {
+      asked.add(1)
+      var m = r.message.reply(dns.NoError)
+      m.answers = [dns.Record(r.message.questions[0].name, dns.CNAME("n{asked.get()}.a.test."), 5)]
+      m
+    },
+  )
+  let r = dns.resolver_of([dns.Client("127.0.0.1", s.port)])
+  let before = time.now_ms()
+  assert(failure(r.find("start.a.test", dns.TypeA)).contains("without an end"))
+  assert(failure(r.addresses("start.a.test")).contains("without an end"))
+  assert(asked.get() < 60, "{asked.get()} questions")
+  assert(time.now_ms() - before < 2000)
+  s.stop()
+
+  // Thousands in one answer, in the order that takes the longest.
+  var m = dns.query("n0.a.test", dns.TypeA)?.reply(dns.NoError)
+  for i in 0..2500 {
+    m.answers.push(dns.Record("n{2499 - i}.a.test.", dns.CNAME("n{2500 - i}.a.test."), 5))
+  }
+  let long = m
+  let t = dns.serve(
+    dns.Server(address: "127.0.0.1", port: -1),
+    fn(r: dns.Request) -> dns.Message! {
+      var out = r.message.reply(dns.NoError)
+      out.answers = long.answers
+      out
+    },
+  )
+  for dnssec in [false, true] {
+    var q = dns.resolver_of([dns.Client("127.0.0.1", t.port)])
+    q.dnssec = dnssec
+    within("a long chain", "64 MB", 2000, fn() {
+      assert(failure(q.find("n0.a.test", dns.TypeA)) != "")
+    })
+  }
+  t.stop()
+}
+
+fn test_a_zone_of_aliases() -> ! {
+  // Of names that lead to each other: a server follows only some.
+  var lines = "$ORIGIN a.test.\n$TTL 5\n@ SOA a b 1 2 3 4 5\n"
+  let zone = dns.read_zone("{lines}$GENERATE 1-60000 n$ CNAME n$\{1\}\n")
+  let q = dns.query("n1.a.test", dns.TypeA)
+  let answer = zone.answer(q)
+  assert(answer.answers.len() < 20)
+  within("many questions about it", "16 MB", 1500, fn() {
+    for _ in 0..2000 {
+      let _ = zone.answer(q)
+    }
+  })
+}
+
+// ================================================================ enormous zones
+
+fn test_enormous_zones() -> ! {
+  // A few lines that would make millions of records.
+  let start = "$ORIGIN a.test.\n$TTL 5\n@ SOA a b 1 2 3 4 5\n"
+  let generated = start + "$GENERATE 1-65536 n$ A 192.0.2.1\n".repeat(1000)
+  within("many $GENERATE", "150 MB", 5000, fn() {
+    let why = failure(dns.read_records(generated, dns.ZoneOptions(max_records: 200_000)))
+    assert(why.contains("more than 200000 records"), why)
+  })
+  let wide = failure(dns.read_records("{start}$GENERATE 1-4000000000 n$ A 192.0.2.1\n", dns.ZoneOptions()))
+  assert(wide.contains("at most 65536 records"), wide)
+
+  // Many records of one name, and names below each other.
+  let texts = dns.query("a.test", dns.TypeTXT)
+  let same = start + "$GENERATE 1-60000 @ TXT t$\n"
+  within("one name", "200 MB", 5000, fn() {
+    let z = dns.read_zone(same) catch e {
+      panic(e.message)
+    }
+    assert_eq(z.names().len(), 1)
+    let m = z.answer(texts)
+    assert(failure(m.write()).contains("65535"), failure(m.write()))
+  })
+}

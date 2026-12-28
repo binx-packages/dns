@@ -1,0 +1,104 @@
+/*
+  The sockets under everything: which addresses they take, and datagrams both ways.
+*/
+
+import asking.udp
+import time
+
+fn failure[T](answer: T!) -> String {
+  match answer {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+// Sends a question and an answer between two sockets; "" when that works.
+fn talk(address: String) -> String! {
+  let server = udp.listen(address, 0)
+  let client = udp.connect(address, server.port(), 1000)
+  client.send("hello".to_bytes())
+  var who = ""
+  for _ in 0..200 {
+    match server.next(udp.LOOK) {
+      some(d) -> {
+        assert_eq(d.data, "hello".to_bytes())
+        assert_eq(d.port(), client.port())
+        who = d.address()
+        assert(server.answer(d, "bonjour".to_bytes()))
+        break
+      }
+      none -> time.sleep(1)
+    }
+  }
+  assert_eq(client.receive(time.now_ms() + 1000), "bonjour".to_bytes())
+  client.close()
+  server.close()
+  who
+}
+
+// The name of the loopback of this computer.
+fn loopback() -> String! {
+  for name in ["lo", "lo0"] {
+    match udp.listen("::1%{name}", 0) {
+      ok(s) -> {
+        s.close()
+        return name
+      }
+      err(_) -> {}
+    }
+  }
+  NotFound("this computer has no loopback")
+}
+
+fn test_addresses_that_a_socket_takes() -> ! {
+  assert_eq(talk("127.0.0.1"), "127.0.0.1")
+  assert_eq(talk("::1"), "::1")
+  // With a network card, by its name and by its number: the loopback is the first.
+  assert_eq(talk("::1%{loopback()}"), "::1")
+  assert_eq(talk("::1%1"), "::1")
+
+  // The card counts: the address of one link can't be reached without it.
+  let alone = failure(udp.connect("fe80::1", 53, 1000))
+  assert(alone != "" and not alone.contains("isn't an IP address"), alone)
+  assert(failure(udp.connect("fe80::1%{loopback()}", 53, 1000)) != alone)
+}
+
+fn test_what_is_not_an_address() {
+  for bad in [
+    "",
+    "montreal",
+    "localhost",
+    "127.0.0",
+    "127.0.0.256",
+    "127.0.0.1%lo",
+    "::1%",
+    "::1%nocard",
+    "::1%a-card-with-a-very-long-name",
+    "::1%0",
+    ":::1",
+    "%1",
+    "1".repeat(200),
+    "127.0.0.1\0",
+  ] {
+    let why = failure(udp.connect(bad, 53, 1000))
+    assert(why.contains("it isn't an IP address and a port"), "{bad}: {why}")
+  }
+  assert(failure(udp.connect("127.0.0.1", 70_000, 1000)).contains("it isn't an IP address and a port"))
+  assert(failure(udp.listen("nowhere", 0)).contains("it isn't an IP address and a port"))
+}
+
+fn test_a_datagram_that_is_too_large() -> ! {
+  let server = udp.listen("127.0.0.1", 0)
+  let client = udp.connect("127.0.0.1", server.port(), 1000)
+  match client.send("x".repeat(70_000).to_bytes()) {
+    ok -> assert(false)
+    err(e) -> assert(e.message.contains("couldn't be sent"))
+  }
+  client.close()
+  server.close()
+
+  // A closed socket stays closed, whoever has its place now.
+  let next = udp.listen("127.0.0.1", 0)
+  assert(failure(server.share()).contains("couldn't be shared"))
+  next.close()
+}

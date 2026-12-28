@@ -1,0 +1,263 @@
+/*
+  Keys, hashes, certificates (DANE), and the signatures that are refused.
+*/
+
+import crypto
+import dns
+import fs
+import signing.{algorithms, rrsets}
+import wire.{names, spelling}
+
+fn failure[T](answer: T!) -> String {
+  match answer {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+fn trouble(done: !) -> String {
+  match done {
+    ok -> ""
+    err(e) -> e.message
+  }
+}
+
+fn test_hashes_of_names() -> ! {
+  // RFC 5155, appendix A.
+  let salt = spelling.hex("aabbccdd")
+  let cases = [
+    ["example", "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom"],
+    ["a.example", "35mthgpgcu1qg68fab165klnsnk3dpvl"],
+    ["ai.example", "gjeqe526plbf1g8mklp59enfd789njgi"],
+    ["*.w.example", "r53bq7cc2uvmubfu5ocmm6pers9tk9en"],
+    ["xx.EXAMPLE", "t644ebqk9bibcna874givr6joj62mlhv"],
+  ]
+  for c in cases {
+    assert_eq(spelling.base32(dns.nsec3_hash(c[0], salt, 12)?), c[1])
+  }
+  assert(failure(dns.nsec3_hash("a.", salt, 100_000)).contains("100000 rounds of hashing"))
+}
+
+// ================================================================ certificates
+
+fn test_certificates() -> ! {
+  let certificate = fs.read_bytes("tests/data/tls/server.der")
+  let print = "2d49cc031c86c2b956e9b813ceaecfe4b863f173df6853ae2e1a4937b0f1a1b1"
+  let key = dns.tlsa(certificate, dns.DaneServer, dns.PublicKey, dns.MatchesSha256)
+  assert_eq(key.text(), "3 1 1 {print}")
+  let whole = dns.tlsa(certificate, dns.PkixAuthority, dns.WholeCertificate, dns.MatchesSha512)
+  assert_eq(whole.text(), "0 0 2 {crypto.sha512(certificate).hex()}")
+  let all = dns.tlsa(certificate, dns.DaneAuthority, dns.WholeCertificate, dns.MatchesFully)
+  assert_eq(all, dns.TLSA(2, 0, 0, certificate))
+  assert_eq(dns.PkixServer.number(), 1)
+
+  for d in [key, whole, all] {
+    assert(dns.tlsa_matches(d, certificate))
+  }
+  let other = certificate.slice(0, certificate.len() - 1)
+  assert(not dns.tlsa_matches(all, other))
+  assert(not dns.tlsa_matches(dns.TLSA(3, 5, 1, other), certificate))
+  assert(not dns.tlsa_matches(dns.TLSA(3, 0, 5, other), certificate))
+  assert(not dns.tlsa_matches(dns.A("192.0.2.1"), certificate))
+  for bad in ["", "68656c6c6f", "3005", "3003300130"] {
+    let why = failure(dns.tlsa(spelling.hex(bad)?, dns.DaneServer, dns.PublicKey, dns.MatchesFully))
+    assert_eq(why, "that isn't a certificate in DER")
+  }
+}
+
+// ================================================================ signatures
+
+fn test_signatures_that_are_refused() -> ! {
+  let key = dns.new_key("a.test", dns.EcdsaP256, dns.SignsZone)
+  let set = [dns.record("www.a.test. 60 IN A 192.0.2.1")?, dns.record("www.a.test. 60 IN A 192.0.2.2")?]
+  let s = key.sign(set, 1000, 2000)
+  let k = key.record(60)
+  assert_eq(trouble(dns.check_signature(s, k, set, 1500)), "")
+  // The order and the capitals don't count.
+  let turned = [dns.record("WWW.a.test. 5 IN A 192.0.2.2")?, set[0]]
+  assert_eq(trouble(dns.check_signature(s, k, turned, 1500)), "")
+
+  assert(trouble(dns.check_signature(s, k, set, 999)).contains("doesn't count yet: it starts at 19700101001640"))
+  assert(trouble(dns.check_signature(s, k, set, 2001)).contains("has expired at 19700101003320"))
+  assert(trouble(dns.check_signature(s, k, [set[0]], 1500)).ends_with("is wrong"))
+  assert(trouble(dns.check_signature(s, k, [], 1500)).contains("there are no records to sign"))
+  assert(trouble(dns.check_signature(s, k, [dns.record("b.a.test. 60 IN A 192.0.2.1")?], 1500)).contains("is one of www.a.test. A"))
+  assert(trouble(dns.check_signature(set[0], k, set, 1500)).contains("isn't a signature"))
+  assert(trouble(dns.check_signature(s, set[0], set, 1500)).contains("isn't a key"))
+  let mixed = [set[0], dns.record("b.a.test. 60 IN A 192.0.2.1")?]
+  assert(trouble(dns.check_signature(s, k, mixed, 1500)) != "")
+
+  let other = dns.new_key("a.test", dns.EcdsaP256, dns.SignsZone)
+  assert(trouble(dns.check_signature(s, other.record(60), set, 1500)).contains("is by the key {key.tag()} of a.test."))
+  var elsewhere = k
+  elsewhere.name = "b.test."
+  assert(trouble(dns.check_signature(s, elsewhere, set, 1500)) != "")
+
+  // A signer that isn't above the name.
+  let stranger = dns.new_key("b.test", dns.EcdsaP256, dns.SignsZone)
+  assert(failure(stranger.sign(set, 1, 2)).contains("www.a.test. isn't in the zone b.test."))
+  match s.data {
+    RRSIG(sig) -> {
+      assert_eq(sig.covered(), dns.TypeA)
+      var foreign = sig
+      foreign.signer = "b.test."
+      let r = dns.Record(s.name, dns.RRSIG(foreign), 60)
+      assert(trouble(dns.check_signature(r, k, set, 1500)).contains("which can't sign it"))
+      foreign = sig
+      foreign.algorithm = 16
+      let unknown = dns.Record(s.name, dns.RRSIG(foreign), 60)
+      assert(trouble(dns.check_signature(unknown, k, set, 1500)) != "")
+      var bytes = sig.signature.to_list()
+      bytes[5] = bytes[5] ^ 1
+      foreign = sig
+      foreign.signature = bytes.to_bytes()
+      assert(trouble(dns.check_signature(dns.Record(s.name, dns.RRSIG(foreign), 60), k, set, 1500)) != "")
+      foreign.signature = "short".to_bytes()
+      assert(trouble(dns.check_signature(dns.Record(s.name, dns.RRSIG(foreign), 60), k, set, 1500)) != "")
+    }
+    _ -> assert(false)
+  }
+
+  // A key that isn't for zones, and one of an algorithm that isn't known here.
+  match k.data {
+    DNSKEY(d) -> {
+      var changed = d
+      changed.flags = 0
+      let r = dns.Record("a.test.", dns.DNSKEY(changed), 60)
+      assert(trouble(dns.check_signature(retagged(s, changed), r, set, 1500)).contains("isn't one that signs zones"))
+      changed = d
+      changed.algorithm = 16
+      let q = dns.Record("a.test.", dns.DNSKEY(changed), 60)
+      assert(trouble(dns.check_signature(retagged(s, changed), q, set, 1500)).contains("the algorithm 16, which this package can't check"))
+    }
+    _ -> assert(false)
+  }
+
+  // The same record twice is signed once.
+  let twice = key.sign([set[0], set[0]], 1000, 2000)
+  assert_eq(trouble(dns.check_signature(twice, k, [set[0]], 1500)), "")
+}
+
+// The signature as if that key had made it.
+fn retagged(s: dns.Record, key: dns.Dnskey) -> dns.Record {
+  match s.data {
+    RRSIG(sig) -> {
+      var out = sig
+      out.tag = dns.key_tag(key)
+      out.algorithm = key.algorithm
+      dns.Record(s.name, dns.RRSIG(out), 60)
+    }
+    _ -> s
+  }
+}
+
+fn test_keys_that_cannot_be() -> ! {
+  assert_eq(dns.new_rsa_key("a.", dns.RsaSha512, dns.SignsZone, 3072)?.algorithm, dns.RsaSha512)
+  assert(failure(dns.new_rsa_key("a.", dns.RsaSha256, dns.SignsZone, 1024)).contains("2048 to 4096 bits here, not 1024"))
+  assert(failure(dns.new_key("a.", dns.Ed448, dns.SignsZone)).contains("can't sign here"))
+  assert(failure(dns.new_key("a..b", dns.Ed25519, dns.SignsZone)) != "")
+  assert(failure(algorithms.sign(dns.Ed448, "", "x".to_bytes())).contains("can't sign here"))
+  assert(failure(algorithms.public_of(dns.Ed448, "")).contains("can't sign here"))
+  assert(failure(algorithms.sign(dns.Ed25519, "???", "x".to_bytes())).contains("32 bytes in base64"))
+  for a in [8, 10, 13, 14, 15, 16, 5, 99] {
+    assert(not algorithms.verify(a, "short".to_bytes(), "x".to_bytes(), "y".to_bytes()))
+    assert(not algorithms.verify(a, spelling.hex("03010001")?, "x".to_bytes(), "y".repeat(64).to_bytes()))
+    assert(not algorithms.verify(a, "k".repeat(300).to_bytes(), "x".to_bytes(), "y".repeat(96).to_bytes()))
+  }
+  for bad in ["", "00", "000101", "0301", "0103{"6e".repeat(20)}"] {
+    assert(failure(algorithms.rsa_pem(spelling.hex(bad)?)) != "", bad)
+  }
+  assert_eq(failure(algorithms.rsa_private_numbers("hello")), "the private key isn't PEM")
+  assert_eq(failure(algorithms.rsa_private_numbers("a\n*\nb")), "the private key isn't PEM")
+  assert(failure(algorithms.curve_pem(dns.EcdsaP256, "x".to_bytes(), "y".to_bytes())).contains("don't have the size of"))
+  // An exponent of more than 255 bytes has a longer head.
+  let large = algorithms.rsa_key("m".to_bytes(), "e".repeat(300).to_bytes())
+  assert_eq(large.slice(0, 3).hex(), "00012c")
+  assert(not algorithms.works(5))
+  assert(not algorithms.works(77))
+  assert_eq(match dns.Digest.of(9) { some(_) -> 1, none -> 0 }, 0)
+}
+
+fn test_files_of_keys_that_cannot_be() -> ! {
+  let folder = "tests/data/keys/ED25519"
+  let public_text = fs.read("{folder}/public")
+  let private_text = fs.read("{folder}/private")
+  let other = fs.read("tests/data/keys/ECDSAP256SHA256/public")
+  assert(failure(dns.read_key("", private_text)).contains("has one DNSKEY record, not 0"))
+  assert(failure(dns.read_key("a. 1 IN A 1.2.3.4", private_text)).contains("has a DNSKEY record, not A"))
+  assert(failure(dns.read_key("a. 1 IN DNSKEY 256 3 77 AAAA", private_text)).contains("algorithm, 77, isn't known"))
+  assert(failure(dns.read_key(other, private_text)) != "")
+  assert_eq(failure(dns.read_key(public_text, "")), "the .private file has no \"PrivateKey\"")
+  let mine = dns.new_key("keys.test", dns.Ed25519, dns.SignsKeys)
+  assert(failure(dns.read_key(public_text, mine.private_text()?)).contains("isn't the one of this DNSKEY record"))
+}
+
+fn test_what_a_key_does_by_itself() -> ! {
+  let key = dns.Key("k.", "secret".to_bytes())
+  assert_eq(key.algorithm, dns.HmacSha256)
+
+  // A message whose last record isn't a signature isn't signed.
+  var m = dns.query("a.test", dns.TypeA)
+  m.edns = dns.Edns()
+  assert_eq(failure(dns.Session(key).check(m.write()?, 0)), "the message isn't signed")
+  m.additional = [dns.Record("b.", dns.A("192.0.2.1"))]
+  m.edns = none
+  assert_eq(failure(dns.Session(key).check(m.write()?, 0)), "the message isn't signed")
+
+  // Numbers that a signature has no room for.
+  let zone_key = dns.new_key("a.", dns.Ed25519, dns.SignsZone)
+  let r = dns.Record("a.", dns.A("192.0.2.1"), 1 << 33)
+  let why = failure(zone_key.sign([r], 0, 60))
+  assert(why.contains("doesn't fit in its place"), why)
+  m.answers = [r]
+  assert(failure(m.write()).contains("time to live of a. is too large"))
+  assert_eq(names.sort_key("a..b"), "a..b")
+}
+
+fn test_a_zone_that_is_no_longer_signed() -> ! {
+  let z = dns.read_zone("$ORIGIN a.test.\n@ 9 SOA a b 1 2 3 4 5\n")
+  z.change([], [])
+  z.sign([dns.new_key("a.test", dns.Ed25519, dns.SignsZone)?], dns.SignOptions())
+  z.change([], [])
+  let signed = z.serial()
+  z.unsign()
+  z.change([], [])
+  assert_eq(z.records().len(), 1)
+  // The steps don't say that the signatures went, so there are none to send.
+  assert(match z.changes_since(signed) { some(_) -> true, none -> false })
+  assert(match z.changes_since(signed - 1) { some(_) -> false, none -> true })
+}
+
+fn test_ds_records() -> ! {
+  let key = dns.new_key("a.test", dns.Ed25519, dns.SignsKeys)
+  match key.record(1).data {
+    DNSKEY(d) -> {
+      let ds = dns.ds_of("a.test", d, dns.Sha256)
+      assert_eq(dns.DS(ds), key.ds(dns.Sha256, 1)?.data)
+      assert(rrsets.is_of(ds, "A.test.", d))
+      assert(not rrsets.is_of(ds, "b.test.", d))
+      var odd = ds
+      odd.digest_kind = 9
+      assert(not rrsets.is_of(odd, "a.test.", d))
+      assert(not rrsets.is_of(ds, "a..test.", d))
+    }
+    _ -> assert(false)
+  }
+}
+
+fn test_signing_a_zone_with_the_wrong_things() -> ! {
+  let z = dns.read_zone("$ORIGIN a.test.\n@ 1 SOA a b 1 2 3 4 5\n")
+  let key = dns.new_key("a.test", dns.Ed25519, dns.SignsZone)
+  let other = dns.new_key("b.test", dns.Ed25519, dns.SignsZone)
+  assert_eq(trouble(z.sign([], dns.SignOptions())), "a zone is signed with at least one key")
+  assert(trouble(z.sign([other], dns.SignOptions())).contains("is of b.test., and the zone is a.test."))
+  assert(trouble(z.sign([key], dns.SignOptions(days: 0))).contains("1 to 3650 days, not 0"))
+  assert(trouble(z.sign([key], dns.SignOptions(nsec3: true, iterations: 9999))).contains("rounds"))
+  assert(not z.has("a.test.x"))
+  let before = z.text()
+  z.sign([key], dns.SignOptions())?
+  assert_eq(z.find("a.test", dns.TypeDNSKEY).len(), 1)
+  z.unsign()
+  assert_eq(z.records().len(), 1)
+  assert(z.text() != before)
+}

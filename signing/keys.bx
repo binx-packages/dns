@@ -1,0 +1,168 @@
+/*
+  keys: a key that signs a zone, new or from the files that BIND's dnssec-keygen writes.
+*/
+
+import base64
+import crypto
+import json
+import messages.data.{Dnskey}
+import messages.domains
+import messages.message.{Record}
+import signing.rrsets
+import signing.algorithms.{Algorithm, Digest}
+import zones.reading.{ZoneOptions}
+
+// What a key is for.
+enum Role {
+  // Signs the records.
+  SignsZone = "zone signing key"
+  // Signs the keys. The zone above has its DS.
+  SignsKeys = "key signing key"
+}
+
+type ZoneKey {
+  zone: String
+  algorithm: Algorithm
+  role: Role
+  // The public half.
+  key: Dnskey
+  // PEM, or for Ed25519 its 32 bytes in base64. Never shown.
+  private secret: String
+
+  // The number that signatures and DS records call it by.
+  fn tag(self) -> Int {
+    rrsets.key_tag(self.key)
+  }
+
+  fn signs_keys(self) -> Bool {
+    self.role == SignsKeys
+  }
+
+  // The DNSKEY record to publish in the zone.
+  fn record(self, ttl: Int) -> Record {
+    Record(self.zone, data.DNSKEY(self.key), ttl)
+  }
+
+  // The DS record to give to the zone above.
+  fn ds(self, digest: Digest, ttl: Int) -> Record! {
+    Record(self.zone, data.DS(rrsets.ds_of(self.zone, self.key, digest)?), ttl)
+  }
+
+  /*
+    The RRSIG record of `records`, which are of one name and one kind. It counts from
+    `starts` to `expires`, in seconds since 1970.
+  */
+  fn sign(self, records: List[Record], starts: Int, expires: Int) -> Record! {
+    rrsets.signature_of(
+      records,
+      self.zone,
+      self.key,
+      starts,
+      expires,
+      fn(bytes: Bytes) -> Bytes! => algorithms.sign(self.algorithm, self.secret, bytes),
+    )
+  }
+
+  // The private key as BIND's files with `.private` at their end have it. Keep it
+  // secret. The other file, `.key`, is `record(ttl).text()`.
+  fn private_text(self) -> String! {
+    let head = "Private-key-format: v1.3\nAlgorithm: {self.algorithm.number()} ({self.algorithm})\n"
+    match self.algorithm {
+      RsaSha256, RsaSha512 -> {
+        var out: List[String] = []
+        let numbers = algorithms.rsa_private_numbers(self.secret)
+        for i in 0..8 {
+          out.push("{RSA_FIELDS[i]}: {base64.encode(numbers[i])}\n")
+        }
+        "{head}{out.join("")}"
+      }
+      Ed25519 -> "{head}PrivateKey: {self.secret}\n"
+      _ -> {
+        let jwk = self.algorithm == algorithms.EcdsaP256 ? crypto.p256_to_jwk(self.secret) : crypto.p384_to_jwk(self.secret)
+        let half: Secret = json.decode(jwk)
+        "{head}PrivateKey: {base64.encode(base64.url_decode(half.d) ?? "".to_bytes())}\n"
+      }
+    }
+  }
+}
+
+private type Secret {
+  d: String
+}
+
+let RSA_FIELDS = [
+  "Modulus",
+  "PublicExponent",
+  "PrivateExponent",
+  "Prime1",
+  "Prime2",
+  "Exponent1",
+  "Exponent2",
+  "Coefficient",
+]
+
+/*
+  A new key for a zone. `bits` is for RSA alone. With EcdsaP256, answers are small and
+  every resolver knows it: take it when nothing asks for another.
+*/
+fn generate(zone: String, algorithm: Algorithm, role: Role, bits: Int) -> ZoneKey! {
+  let secret = algorithms.generate(algorithm, bits)
+  let key = Dnskey(
+    flags: role == SignsKeys ? 257 : 256,
+    algorithm: algorithm.number(),
+    key: algorithms.public_of(algorithm, secret),
+  )
+  ZoneKey(domains.full(zone)?, algorithm, role, key, secret)
+}
+
+/*
+  The key of BIND's two files: `Kexample.com.+013+12345.key`, a DNSKEY record, and
+  `Kexample.com.+013+12345.private`.
+*/
+fn read(public_text: String, private_text: String) -> ZoneKey! {
+  let records = reading.read(public_text, ZoneOptions())
+  if records.len() != 1 {
+    return Invalid("the .key file has one DNSKEY record, not {records.len()} records")
+  }
+  let key = match records[0].data {
+    DNSKEY(k) -> k
+    _ -> return Invalid("the .key file has a DNSKEY record, not {records[0].kind()}")
+  }
+  let algorithm = match Algorithm.of(key.algorithm) {
+    some(a) -> a
+    none -> return Invalid("the key's algorithm, {key.algorithm}, isn't known here")
+  }
+
+  var values: Map[String, Bytes] = {}
+  for line in private_text.split("\n") {
+    let parts = line.split(": ")
+    if parts.len() == 2 {
+      match base64.decode(parts[1].trim()) {
+        some(b) -> values[parts[0].trim()] = b
+        none -> {}
+      }
+    }
+  }
+  let secret = match algorithm {
+    RsaSha256, RsaSha512 -> {
+      var numbers: List[Bytes] = []
+      for f in RSA_FIELDS {
+        numbers.push(value(values, f)?)
+      }
+      algorithms.rsa_private_pem(numbers)
+    }
+    EcdsaP256, EcdsaP384 -> algorithms.curve_pem(algorithm, value(values, "PrivateKey")?, key.key)?
+    _ -> base64.encode(value(values, "PrivateKey")?)
+  }
+  if algorithms.public_of(algorithm, secret) != key.key {
+    return Invalid("the private key isn't the one of this DNSKEY record")
+  }
+  ZoneKey(records[0].name, algorithm, key.flags & 1 == 1 ? SignsKeys : SignsZone, key, secret)
+}
+
+private fn value(values: Map[String, Bytes], name: String) -> Bytes! {
+  match values[name] {
+    some(b) -> b
+    none -> Invalid("the .private file has no \"{name}\"")
+  }
+}

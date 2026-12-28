@@ -1,0 +1,395 @@
+/*
+  checking: answers with signatures that lead up to the root (DNSSEC, RFC 4035, 5): the
+  root's keys sign where the next zone's key is, and so on, down to the answer.
+
+  An answer is either right, or from a part that is proven to be without signatures, or
+  refused.
+*/
+
+import asking.resolver.{Resolver}
+import messages.domains
+import messages.data.{Rrsig}
+import messages.kinds.{Kind, kind_text}
+import messages.message.{Message, Record}
+import shared
+import signing.{algorithms, denial, rrsets}
+import texts.showing
+import time
+
+// How many questions one answer may take, and how many signatures. A hostile zone may
+// ask for many more (KeyTrap, CVE-2023-50387).
+let MAX_QUESTIONS = 80
+let MAX_SIGNATURES = 120
+
+// The root's keys, as its DS records, from https://data.iana.org/root-anchors/: the one
+// of 2017 and the one of 2024.
+let ROOT_ANCHORS = [
+  "20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D",
+  "38696 8 2 683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16",
+]
+
+// The answer to a question, checked: `authentic` says whether it was signed. Forbidden
+// when a signature is wrong or missing.
+fn ask(r: Resolver, name: String, kind: Kind) -> Message! {
+  let c = Checker(r, shared.number(0), shared.number(0), time.now().unix())
+  var m = r.fetch(name, kind, true)
+  m.authentic = c.check(m, name, kind) catch e {
+    return Forbidden("{name} {kind}: {e.message} (DNSSEC)")
+  }
+  m
+}
+
+// Who signs a name: a zone and its keys, or nobody.
+enum Trust {
+  Nobody
+  Zone(name: String, keys: List[Record])
+}
+
+// An RRSIG record, and what it says.
+private type Seal {
+  record: Record
+  sig: Rrsig
+}
+
+type Checker {
+  resolver: Resolver
+  questions: shared.Number
+  signatures: shared.Number
+  // Seconds since 1970.
+  now: Int
+
+  // Whether the message is signed rightly; false when it needs no signature.
+  fn check(self, m: Message, name: String, kind: Kind) -> Bool! {
+    var secure = true
+    for set in sets(m.answers) {
+      secure = self.check_set(set, m)? and secure
+    }
+
+    // Where the aliases lead, and whether something is there.
+    var at = name
+    for _ in 0..32 {
+      match alias(m.answers, at) {
+        some(next) -> {
+          if kind == kinds.TypeCNAME {
+            break
+          }
+          at = next
+        }
+        none -> break
+      }
+    }
+    for r in m.answers {
+      if domains.same(r.name, at) and (r.kind() == kind or kind == kinds.TypeANY) {
+        return secure
+      }
+    }
+    if m.answers.len() > 0 and not has_soa(m.authority) {
+      // The way goes on in another zone.
+      return secure
+    }
+
+    match self.trust(kind == kinds.TypeDS and at != "." ? domains.parent(at) : at)? {
+      Nobody -> false
+      Zone(zone, keys) -> {
+        let proofs = self.proofs(m.authority, zone, keys)
+        match denial.denial(at, kind.number(), zone, proofs) {
+          NoName -> m.code == kinds.NXDomain ? secure : Invalid("the proof is that there's no such name, and the answer doesn't say so")
+          NoKind -> m.code == kinds.NoError ? secure : Invalid("the answer says that there's no such name, and the proof that there is")
+          Unsigned -> false
+          Unproven -> Invalid("nothing proves that it isn't there")
+        }
+      }
+    }
+  }
+
+  // The NSEC and NSEC3 records whose signatures are right.
+  private fn proofs(self, records: List[Record], zone: String, keys: List[Record]) -> List[Record]! {
+    var out: List[Record] = []
+    for set in sets(records) {
+      let n = set[0].data.number()
+      if n == 47 or n == 50 {
+        self.verify(set, signatures(records, set[0]), zone, keys)?
+        for r in set {
+          out.push(r)
+        }
+      }
+    }
+    out
+  }
+
+  private fn check_set(self, set: List[Record], m: Message) -> Bool! {
+    let first = set[0]
+    let owner = first.kind() == kinds.TypeDS and first.name != "." ? domains.parent(first.name) : first.name
+    match self.trust(owner)? {
+      Nobody -> false
+      Zone(zone, keys) -> {
+        let signed = signatures(m.answers, first)
+        if signed.len() == 0 and made_from_dname(first, m.answers) {
+          return true
+        }
+        let labels = self.verify(set, signed, zone, keys)
+        // From a `*`: then there must be no name nearer to the one that was asked.
+        if labels < domains.count(first.name) - (first.name.starts_with("*.") ? 1 : 0) {
+          if not denial.covers(first.name, zone, self.proofs(m.authority, zone, keys)?) {
+            return Invalid("nothing proves that {first.name} is only a name made from *")
+          }
+        }
+        true
+      }
+    }
+  }
+
+  // Finds a signature of the set that is right, and gives how many labels it signs.
+  private fn verify(self, set: List[Record], signed: List[Seal], zone: String, keys: List[Record]) -> Int! {
+    let what = "{set[0].name} {kind_text(set[0].data.number())}"
+    var last: Error? = none
+    for s in signed {
+      let sig = s.sig
+      if not domains.same(sig.signer, zone) {
+        continue
+      }
+      for k in keys {
+        match k.data {
+          DNSKEY(key) -> {
+            if key.algorithm != sig.algorithm or rrsets.key_tag(key) != sig.tag {
+              continue
+            }
+            if self.signatures.add(1) > MAX_SIGNATURES {
+              return Invalid("it takes more than {MAX_SIGNATURES} signatures")
+            }
+            rrsets.check(s.record, k, set, self.now) catch e {
+              last = e
+              continue
+            }
+            return sig.labels
+          }
+          _ -> {}
+        }
+      }
+    }
+    match last {
+      some(e) -> return e
+      none -> {}
+    }
+    Invalid("{what} isn't signed by {zone}")
+  }
+
+  // ================================================================ the way from the root
+
+  // Who signs the records of a name: from the root down, zone by zone.
+  fn trust(self, name: String) -> Trust! {
+    var zone = "."
+    var keys: List[Record] = self.root_keys()
+    var ways: List[String] = []
+    var up = name
+    while up != "." {
+      ways.push(up)
+      up = domains.parent(up)
+    }
+    ways.reverse()
+    for way in ways {
+      let m = self.get(way, kinds.TypeDS)
+      let there = of(m.answers, way, kinds.TypeDS)
+      if there.len() > 0 {
+        self.verify(there, signatures(m.answers, there[0]), zone, keys)?
+        if not some_works(there) {
+          // Signed in a way that nobody here can check: as if it weren't (RFC 4035, 5.2).
+          return Nobody
+        }
+        keys = self.keys_of(way, there)
+        zone = way
+        continue
+      }
+      if m.answers.len() > 0 {
+        // An alias, so no zone begins here.
+        continue
+      }
+      let proofs = self.proofs(m.authority, zone, keys)
+      match denial.denial(way, 43, zone, proofs) {
+        Unsigned -> return Nobody
+        NoName -> return Zone(zone, keys)
+        NoKind -> {
+          if begins(way, zone, proofs) {
+            return Nobody
+          }
+        }
+        Unproven -> return Invalid("{zone} doesn't prove whether {way} has a key")
+      }
+    }
+    Zone(zone, keys)
+  }
+
+  private fn root_keys(self) -> List[Record]! {
+    var anchors = self.resolver.anchors
+    if anchors.len() == 0 {
+      anchors = root_anchors()
+    }
+    self.keys_of(".", anchors)
+  }
+
+  // The keys of a zone, when one that `trusted` names signs them all.
+  private fn keys_of(self, zone: String, trusted: List[Record]) -> List[Record]! {
+    let m = self.get(zone, kinds.TypeDNSKEY)
+    let keys = of(m.answers, zone, kinds.TypeDNSKEY)
+    if keys.len() == 0 {
+      return Invalid("{zone} has no key, and the zone above says that it does")
+    }
+    var entry: List[Record] = []
+    for k in keys {
+      for t in trusted {
+        match k.data {
+          DNSKEY(key) -> {
+            let is_it = match t.data {
+              DS(ds) -> rrsets.is_of(ds, zone, key)
+              DNSKEY(other) -> other == key
+              _ -> false
+            }
+            if is_it and not entry.contains(k) {
+              entry.push(k)
+            }
+          }
+          _ -> {}
+        }
+      }
+    }
+    if entry.len() == 0 {
+      return Invalid("no key of {zone} is one that the zone above names")
+    }
+    self.verify(keys, signatures(m.answers, keys[0]), zone, entry)?
+    keys
+  }
+
+  private fn get(self, name: String, kind: Kind) -> Message! {
+    let key = "{name.lower()} {kind.number()} raw"
+    match self.resolver.cache.get(key) {
+      some(m) -> return m
+      none -> {}
+    }
+    if self.questions.add(1) > MAX_QUESTIONS {
+      return Invalid("it takes more than {MAX_QUESTIONS} questions")
+    }
+    let m = self.resolver.fetch(name, kind, true)
+    self.resolver.cache.put(key, m)
+    m
+  }
+}
+
+// ================================================================ small helpers
+
+private fn root_anchors() -> List[Record]! {
+  var out: List[Record] = []
+  for text in ROOT_ANCHORS {
+    out.push(Record(".", showing.data_of(43, text.split(" "), ".")?))
+  }
+  out
+}
+
+// The records by name and kind, without the signatures.
+private fn sets(records: List[Record]) -> List[List[Record]] {
+  var places: Map[String, Int] = {}
+  var out: List[List[Record]] = []
+  for r in records {
+    let n = r.data.number()
+    if n == 46 {
+      continue
+    }
+    let key = "{r.name.lower()} {n}"
+    match places[key] {
+      some(i) -> out[i].push(r)
+      none -> {
+        places[key] = out.len()
+        out.push([r])
+      }
+    }
+  }
+  out
+}
+
+private fn signatures(records: List[Record], of: Record) -> List[Seal] {
+  var out: List[Seal] = []
+  for r in records {
+    match r.data {
+      RRSIG(sig) -> {
+        if sig.covers == of.data.number() and domains.same(r.name, of.name) {
+          out.push(Seal(r, sig))
+        }
+      }
+      _ -> {}
+    }
+  }
+  out
+}
+
+private fn of(records: List[Record], name: String, kind: Kind) -> List[Record] {
+  var out: List[Record] = []
+  for r in records {
+    if r.kind() == kind and domains.same(r.name, name) {
+      out.push(r)
+    }
+  }
+  out
+}
+
+private fn alias(records: List[Record], name: String) -> String? {
+  for r in records {
+    match r.data {
+      CNAME(target) -> {
+        if domains.same(r.name, name) {
+          return target
+        }
+      }
+      _ -> {}
+    }
+  }
+  none
+}
+
+private fn has_soa(records: List[Record]) -> Bool {
+  for r in records {
+    if r.data.number() == 6 {
+      return true
+    }
+  }
+  false
+}
+
+// Whether a CNAME is what a DNAME in the same answer makes of the name (RFC 6672, 5.3.1).
+private fn made_from_dname(r: Record, answers: List[Record]) -> Bool {
+  let target = match r.data {
+    CNAME(t) -> t
+    _ -> return false
+  }
+  for d in answers {
+    match d.data {
+      DNAME(to) -> {
+        let below = domains.is_under(r.name, d.name) and not domains.same(r.name, d.name)
+        let kept = domains.labels(r.name).slice(0, domains.count(r.name) - (below ? domains.count(d.name) : 0)).join(".")
+        if below and domains.same(target, "{kept}.{to == "." ? "" : to}") {
+          return true
+        }
+      }
+      _ -> {}
+    }
+  }
+  false
+}
+
+// Whether one of the DS records uses an algorithm and a digest that are known here.
+private fn some_works(records: List[Record]) -> Bool {
+  for r in records {
+    match r.data {
+      DS(ds) -> {
+        if algorithms.works(ds.algorithm) and (ds.digest_kind == 2 or ds.digest_kind == 4 or ds.digest_kind == 1) {
+          return true
+        }
+      }
+      _ -> {}
+    }
+  }
+  false
+}
+
+// Whether the proof that `name` has no DS says that another zone begins there.
+private fn begins(name: String, zone: String, proofs: List[Record]) -> Bool {
+  denial.kinds_at(name, zone, proofs).contains(2)
+}

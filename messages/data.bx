@@ -1,0 +1,227 @@
+/*
+  data: what records say. One case for each kind that programs use; the kinds that
+  hardly anybody uses keep their fields as texts (`Fields`), and the unknown ones
+  their bytes (`Other`).
+
+  Records hold numbers as they travel: a new algorithm or type passes through this
+  package without a change.
+*/
+
+import messages.sending
+import messages.kinds.{Kind}
+import messages.services.{Service}
+
+enum Data {
+  // An IPv4 address, "192.0.2.1".
+  A(address: String)
+  // An IPv6 address, "2001:db8::1".
+  AAAA(address: String)
+  // A name server of the zone.
+  NS(host: String)
+  // The name is another name of `target`.
+  CNAME(target: String)
+  // Everything below the name is below `target` instead.
+  DNAME(target: String)
+  // The name of an address.
+  PTR(host: String)
+  // A mail server; the lowest preference first.
+  MX(preference: Int, host: String)
+  // Texts of up to 255 bytes each. `dns.txt("...")` makes one of any text.
+  TXT(parts: List[Bytes])
+  // The zone's main record.
+  SOA(soa: Soa)
+  // Where a service is.
+  SRV(priority: Int, weight: Int, port: Int, host: String)
+  // Who may issue certificates: CAA(0, "issue", "letsencrypt.org").
+  CAA(flags: Int, tag: String, value: String)
+  URI(priority: Int, weight: Int, target: String)
+  NAPTR(rule: Naptr)
+  // How to reach a service, and a web site.
+  SVCB(service: Service)
+  HTTPS(service: Service)
+  // The print of a certificate or a key.
+  TLSA(usage: Int, selector: Int, matching: Int, data: Bytes)
+  SMIMEA(usage: Int, selector: Int, matching: Int, data: Bytes)
+  SSHFP(algorithm: Int, kind: Int, print: Bytes)
+  // Signed zones.
+  DS(ds: Ds)
+  CDS(ds: Ds)
+  DNSKEY(key: Dnskey)
+  CDNSKEY(key: Dnskey)
+  RRSIG(sig: Rrsig)
+  NSEC(next: String, kinds: List[Int])
+  NSEC3(range: Nsec3)
+  NSEC3PARAM(param: Nsec3Param)
+  // A message's signature: `message.sign` and `message.check` work with it.
+  TSIG(tsig: Tsig)
+  // Another kind that has a name, its fields as a zone file writes them, without
+  // quotes: Fields("HINFO", ["ARM64", "Linux"]).
+  Fields(kind: Kind, fields: List[String])
+  // A kind without a name here, or bytes that the kinds above can't hold.
+  Other(number: Int, bytes: Bytes)
+  // No data at all, as updates have.
+  Empty(number: Int)
+
+  // The kind, as an enum: "MX". `number` tells the unknown ones apart.
+  fn kind(self) -> Kind {
+    Kind.of(self.number())
+  }
+
+  // The kind's number: 15 for MX.
+  fn number(self) -> Int {
+    match self {
+      A -> 1
+      AAAA -> 28
+      NS -> 2
+      CNAME -> 5
+      DNAME -> 39
+      PTR -> 12
+      MX -> 15
+      TXT -> 16
+      SOA -> 6
+      SRV -> 33
+      CAA -> 257
+      URI -> 256
+      NAPTR -> 35
+      SVCB -> 64
+      HTTPS -> 65
+      TLSA -> 52
+      SMIMEA -> 53
+      SSHFP -> 44
+      DS -> 43
+      CDS -> 59
+      DNSKEY -> 48
+      CDNSKEY -> 60
+      RRSIG -> 46
+      NSEC -> 47
+      NSEC3 -> 50
+      NSEC3PARAM -> 51
+      TSIG -> 250
+      Fields(kind, _) -> kind.number()
+      Other(number, _) -> number
+      Empty(number) -> number
+    }
+  }
+}
+
+type Soa {
+  // The main server.
+  primary: String
+  // Who looks after the zone: "hostmaster.example.com." is hostmaster@example.com.
+  mailbox: String
+  // Goes up at each change.
+  serial: Int
+  // Seconds between two looks of the other servers.
+  refresh: Int = 7200
+  // Seconds until they try again.
+  retry: Int = 3600
+  // Seconds until they give up.
+  expire: Int = 1209600
+  // Seconds that "there's no such name" may be remembered.
+  minimum: Int = 3600
+}
+
+type Naptr {
+  order: Int
+  preference: Int
+  flags: String = ""
+  services: String = ""
+  regexp: String = ""
+  replacement: String = "."
+}
+
+type Ds {
+  tag: Int
+  algorithm: Int
+  // 1 is SHA-1, 2 SHA-256, 4 SHA-384.
+  digest_kind: Int
+  digest: Bytes
+}
+
+type Dnskey {
+  // 256 for a key that signs the zone, 257 for one that signs its keys.
+  flags: Int
+  protocol: Int = 3
+  algorithm: Int
+  key: Bytes
+}
+
+type Rrsig {
+  // The number of the kind that it signs.
+  covers: Int
+  algorithm: Int
+  labels: Int
+  original_ttl: Int
+  // Seconds since 1970, of 32 bits.
+  expires: Int
+  starts: Int
+  tag: Int
+  signer: String
+  signature: Bytes
+
+  fn covered(self) -> Kind {
+    Kind.of(self.covers)
+  }
+}
+
+type Nsec3 {
+  hash: Int = 1
+  flags: Int = 0
+  iterations: Int = 0
+  salt: Bytes = "".to_bytes()
+  next: Bytes
+  kinds: List[Int]
+
+  // Names without a signature may be in between.
+  fn is_opt_out(self) -> Bool {
+    self.flags & 1 == 1
+  }
+}
+
+type Nsec3Param {
+  hash: Int = 1
+  flags: Int = 0
+  iterations: Int = 0
+  salt: Bytes = "".to_bytes()
+}
+
+type Tsig {
+  algorithm: String
+  // Seconds since 1970.
+  signed: Int
+  // How many seconds a clock may be wrong.
+  fudge: Int = 300
+  mac: Bytes
+  original_id: Int
+  // 16 is a wrong signature, 17 an unknown key, 18 a wrong time.
+  error: Int = 0
+  other: Bytes = "".to_bytes()
+}
+
+// The numbers of kinds: kinds_of([dns.TypeA, dns.TypeMX]) is [1, 15].
+fn kinds_of(kinds: List[Kind]) -> List[Int] {
+  var out: List[Int] = []
+  for k in kinds {
+    if not out.contains(k.number()) {
+      out.push(k.number())
+    }
+  }
+  out.sort()
+  out
+}
+
+// A record's texts of any length: pieces of up to 255 bytes.
+fn txt(text: String) -> Data {
+  let bytes = text.to_bytes()
+  var parts: List[Bytes] = []
+  var at = 0
+  while at < bytes.len() {
+    let end = at + 255 < bytes.len() ? at + 255 : bytes.len()
+    parts.push(bytes.slice(at, end))
+    at = end
+  }
+  if parts.len() == 0 {
+    parts.push(bytes)
+  }
+  TXT(parts)
+}

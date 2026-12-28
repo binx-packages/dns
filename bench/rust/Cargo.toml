@@ -1,0 +1,13 @@
+[package]
+name = "dnsbench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+hickory-proto = { version = "=0.26.4", features = ["dnssec-ring"] }
+critical-section = { version = "1", features = ["std"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

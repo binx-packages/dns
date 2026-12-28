@@ -1,0 +1,165 @@
+/*
+  authority: a server's answers from its zones: questions, whole zones for other servers,
+  updates, and word that a zone changed elsewhere.
+*/
+
+import answering.server.{Request}
+import asking.client
+import messages.domains
+import messages.kinds
+import messages.message.{Message, Record}
+import shared
+import wire.names
+import zones.zone.{Zone}
+
+type Authority {
+  private zones: shared.Table[String, Zone]
+  // The names of the keys whose holder may have a whole zone; "*" is anybody.
+  transfer_keys: List[String] = []
+  // The names of the keys whose holder may change the zones.
+  update_keys: List[String] = []
+  // Is called with the name of a zone when its main server says that it changed.
+  // Mostly: `copy.refresh(main)`.
+  notified: (fn(String))? = none
+
+  // One more zone, or a new one in the place of the old.
+  fn put(self, zone: Zone) {
+    self.zones.put(zone.origin.lower(), zone)
+  }
+
+  @ignorable
+  fn remove(self, origin: String) -> Bool {
+    self.zones.forget(names.absolute(origin, ".").lower())
+  }
+
+  // The zone that a name is in: the one with the longest name, of several.
+  fn zone_of(self, name: String) -> Zone? {
+    var at = name.lower()
+    while true {
+      match self.zones.get(at) {
+        some(z) -> return z
+        none -> {}
+      }
+      if at == "." {
+        return none
+      }
+      at = domains.parent(at)
+    }
+  }
+
+  // The answer to a request: give it to `serve` as the handler.
+  fn answer(self, r: Request) -> Message! {
+    let m = r.message
+    if m.questions.len() != 1 {
+      return m.reply(kinds.FormErr)
+    }
+    let q = m.questions[0]
+    let zone = match self.zone_of(q.name) {
+      some(z) -> z
+      none -> return m.reply(m.purpose == kinds.Query ? kinds.Refused : kinds.NotAuth)
+    }
+    let is_apex = domains.same(q.name, zone.origin)
+    match m.purpose {
+      Query -> {
+        if q.kind == kinds.TypeAXFR or q.kind == kinds.TypeIXFR {
+          if not is_apex {
+            return m.reply(kinds.NotAuth)
+          }
+          return self.transfer(zone, r)
+        }
+        // The DS of a zone is in the one above it, when that one is here too.
+        if q.kind == kinds.TypeDS and is_apex and q.name != "." {
+          match self.zone_of(domains.parent(q.name)) {
+            some(above) -> return above.answer(m)
+            none -> {}
+          }
+        }
+        zone.answer(m)
+      }
+      Notify -> {
+        var out = m.reply(is_apex ? kinds.NoError : kinds.NotAuth)
+        out.authoritative = true
+        match self.notified {
+          some(tell) -> {
+            if is_apex {
+              spawn tell(zone.origin)
+            }
+          }
+          none -> {}
+        }
+        out
+      }
+      Update -> allowed(self.update_keys, r.key) ? zone.update(m) : m.reply(kinds.Refused)
+      _ -> m.reply(kinds.NotImp)
+    }
+  }
+
+  private fn transfer(self, zone: Zone, r: Request) -> Message! {
+    let m = r.message
+    if not allowed(self.transfer_keys, r.key) {
+      return m.reply(kinds.Refused)
+    }
+    var out = m.reply(kinds.NoError)
+    out.authoritative = true
+    let soa = zone.soa_record()
+    if m.questions[0].kind == kinds.TypeIXFR {
+      let theirs = match m.authority.first() {
+        some(a) -> match a.data {
+          SOA(s) -> s.serial
+          _ -> return m.reply(kinds.FormErr)
+        }
+        none -> return m.reply(kinds.FormErr)
+      }
+      // One record says: this is the newest. Over UDP, also: ask again over TCP.
+      if r.protocol == client.Udp or zone.serial()? == theirs {
+        out.answers = [soa]
+        return out
+      }
+      match zone.changes_since(theirs) {
+        some(changes) -> {
+          var all = [soa]
+          for c in changes {
+            all.push(c.from)
+            for r in c.removed {
+              all.push(r)
+            }
+            all.push(c.to)
+            for r in c.added {
+              all.push(r)
+            }
+          }
+          all.push(soa)
+          out.answers = all
+          return out
+        }
+        none -> {}
+      }
+    } else if r.protocol == client.Udp {
+      return m.reply(kinds.FormErr)
+    }
+    var all: List[Record] = zone.records()
+    all.push(soa)
+    out.answers = all
+    out
+  }
+}
+
+private fn allowed(keys: List[String], key: String) -> Bool {
+  if keys.contains("*") {
+    return true
+  }
+  for k in keys {
+    if key != "" and domains.same(k, key) {
+      return true
+    }
+  }
+  false
+}
+
+fn authority(zones: List[Zone]) -> Authority {
+  let a = Authority(shared.table())
+  for z in zones {
+    a.put(z)
+  }
+  a
+}

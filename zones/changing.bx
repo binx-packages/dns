@@ -1,0 +1,196 @@
+/*
+  changing: several changes of a zone at once, with a new serial number, and what they
+  were, for the servers that have a copy (IXFR, RFC 1995). A part of `Zone`.
+*/
+
+import messages.data
+import messages.domains
+import messages.message.{Record}
+import zones.zone.{Zone, small}
+
+// From one serial number to the next.
+type Change {
+  from: Record
+  to: Record
+  removed: List[Record] = []
+  added: List[Record] = []
+}
+
+// A change that the zone remembers, and the serial number that it led to.
+type Step {
+  change: Change
+  serial: Int
+}
+
+type Exchanged {
+  gone: List[Record]
+  came: List[Record]
+}
+
+// How many changes a zone remembers.
+let REMEMBERED = 100
+
+extend Zone {
+  /*
+    Takes records out and adds others, and raises the serial number once. Gives the new
+    one. Invalid, and nothing changed, when one of the new records can't be in the zone.
+
+    A process that looks meanwhile may see some of the changes and not yet the others.
+  */
+  @ignorable
+  fn change(self, removed: List[Record], added: List[Record]) -> Int! {
+    let old = self.soa()
+    let before = self.soa_record()
+    var next = old
+    var others: List[Record] = []
+    for r in added {
+      match r.data {
+        SOA(s) -> next = s
+        _ -> others.push(r)
+      }
+    }
+    // The serial of a new SOA counts only when it is a later one.
+    if not is_newer(next.serial, old.serial) {
+      next.serial = old.serial + 1 & 0xffffffff
+      // 0 would mean something else to some servers.
+      if next.serial == 0 {
+        next.serial = 1
+      }
+    }
+    let after = Record(before.name, data.SOA(next), before.ttl, before.class, before.class_number)
+    others.push(after)
+    let done = self.exchange(removed, others)
+    self.journal.put(old.serial, Step(Change(before, after, done.gone, done.came), next.serial))
+    self.index()
+    next.serial
+  }
+
+  // Does a change of another server as it is, with its serial number. Invalid, and
+  // nothing changed, when one of its records can't be in the zone.
+  fn follow(self, change: Change) -> ! {
+    let old = self.soa_record()
+    let serial = self.serial()
+    if change.to.data.number() != 6 {
+      return Invalid("a change ends with the SOA record of the zone")
+    }
+    if old.data != change.from.data {
+      return Conflict("the change starts from another serial number than the zone's, {serial}")
+    }
+    var added = change.added
+    added.push(change.to)
+    let _ = self.exchange(change.removed, added)
+    self.journal.put(serial, Step(change, self.serial()?))
+    self.index()
+  }
+
+  // Takes records out and puts others in: all of them, or none when one can't be there.
+  private fn exchange(self, removed: List[Record], added: List[Record]) -> Exchanged! {
+    var before: Map[String, List[Record]] = {}
+    for list in [removed, added] {
+      for r in list {
+        let name = small(r.name)
+        before[name] = before[name] ?? self.at(name)
+      }
+    }
+    for r in removed {
+      self.remove(r)
+    }
+    for r in added {
+      self.add(r) catch e {
+        for name in before.keys() {
+          self.put(name, before[name] ?? [])
+        }
+        return e
+      }
+    }
+
+    // What really changed: an alias that another one replaced went too, and so did
+    // records that have another time to live now.
+    var out = Exchanged([], [])
+    for name in before.keys() {
+      let old = before[name] ?? []
+      let new = self.at(name)
+      for r in missing(old, new) {
+        out.gone.push(r)
+      }
+      for r in missing(new, old) {
+        out.came.push(r)
+      }
+    }
+    out
+  }
+
+  // Every record anew. What was there before and isn't in `records` goes.
+  fn replace(self, records: List[Record]) -> ! {
+    let other = Zone.of(records)
+    if not domains.same(other.origin, self.origin) {
+      return Invalid("the records are of the zone {other.origin}, not {self.origin}")
+    }
+    let there = self.nodes.keys()
+    for name in other.nodes.keys() {
+      match other.nodes.get(name) {
+        some(n) -> self.nodes.put(name, n)
+        none -> {}
+      }
+    }
+    for name in there {
+      if not other.nodes.has(name) {
+        self.nodes.forget(name)
+      }
+    }
+    self.journal.clear()
+    self.index()
+  }
+
+  // The SOA record itself, which `answer` sends with every "there's nothing".
+  fn soa_record(self) -> Record! {
+    for r in self.at(self.origin) {
+      if r.data.number() == 6 {
+        return r
+      }
+    }
+    NotFound("the zone {self.origin} has no SOA record")
+  }
+
+  /*
+    What changed since a serial number, step by step. `none` when that isn't known any
+    more: then the whole zone has to be sent. The last {REMEMBERED} changes are kept.
+  */
+  fn changes_since(self, serial: Int) -> List[Change]? {
+    var out: List[Change] = []
+    var at = serial
+    let now = self.serial() catch _ {
+      return none
+    }
+    while at != now {
+      match self.journal.get(at) {
+        some(step) -> {
+          out.push(step.change)
+          at = step.serial
+        }
+        none -> return none
+      }
+      if out.len() > REMEMBERED {
+        return none
+      }
+    }
+    out
+  }
+}
+
+// The records of a list that aren't in another, without the SOA.
+private fn missing(records: List[Record], others: List[Record]) -> List[Record] {
+  var out: List[Record] = []
+  for r in records {
+    if r.data.number() != 6 and not others.contains(r) {
+      out.push(r)
+    }
+  }
+  out
+}
+
+// Whether a serial number comes after another: they go round (RFC 1982).
+fn is_newer(a: Int, b: Int) -> Bool {
+  let ahead = a - b & 0xffffffff
+  ahead != 0 and ahead < 1 << 31
+}

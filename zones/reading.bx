@@ -1,0 +1,373 @@
+/*
+  reading: zone files (RFC 1035, 5; BIND's $TTL and $GENERATE), as records.
+*/
+
+import messages.data.{Data}
+import messages.kinds.{Class, class_number, kind_number, kind_text}
+import messages.message.{Record}
+import texts.showing
+import wire.{names, spelling}
+import zones.scanning
+
+type ZoneOptions {
+  // What names without a dot at their end are below, until the file says $ORIGIN.
+  origin: String = "."
+  // The seconds of the records before the file says any.
+  ttl: Int = 3600
+  // Gives the text of the files that $INCLUDE names. Without it $INCLUDE is refused:
+  // a file of a stranger could name any other.
+  include: (fn(String) -> String!)? = none
+  // How deep files may include files.
+  max_depth: Int = 7
+  // The most records, those of $GENERATE too. 0: any number.
+  max_records: Int = 1_000_000
+  // The most that one $GENERATE may make.
+  max_generated: Int = 65536
+}
+
+fn read(text: String, options: ZoneOptions) -> List[Record]! {
+  var r = Reader(options: options, origin: names.tidy(names.absolute(options.origin, "."))?, ttl: options.ttl)
+  r.file(text, "", 0)?.made
+}
+
+private type Reader {
+  options: ZoneOptions
+  origin: String
+  ttl: Int
+  // Whether $TTL said it: then a record's own doesn't count for the next one.
+  fixed_ttl: Bool = false
+  owner: String = ""
+  // The same as the file writes it: most records repeat it.
+  written: String = ""
+  class: Int = 1
+  // The records of the entry or the text that was read last. Not all of them: a list
+  // that grew here would be copied for each record.
+  made: List[Record] = []
+  count: Int = 0
+
+  // The reader after a whole text.
+  fn file(self, text: String, title: String, depth: Int) -> Reader! {
+    var all: List[Record] = []
+    var r = self
+    var marks = [0, 1, 0, 1]
+    while true {
+      marks = scanning.next(marks, text)
+      if marks[scanning.STATE] > scanning.INDENTED {
+        let why = match marks[scanning.STATE] {
+          2 -> "a quote isn't closed"
+          3 -> "a ( isn't closed"
+          _ -> "a ) closes nothing"
+        }
+        return Invalid("{title}line {marks[scanning.LINE]}: {why}")
+      }
+      if marks.len() == scanning.FIRST {
+        break
+      }
+      r = r.entry(text, marks, title, depth) catch e {
+        // An included file says its own line.
+        let line = marks[scanning.LINE]
+        return Invalid(e.fields.has("line") ? e.message : "{title}line {line}: {e.message}", {"line": "{line}"})
+      }
+      if r.made.len() == 1 {
+        all.push(r.made[0])
+      } else {
+        for r in r.made {
+          all.push(r)
+        }
+      }
+      if r.options.max_records > 0 and r.count > r.options.max_records {
+        return Invalid("the zone has more than {r.options.max_records} records", {"line": "0"})
+      }
+    }
+    r.made = all
+    r
+  }
+
+  private fn entry(self, text: String, marks: List[Int], title: String, depth: Int) -> Reader! {
+    var r = self
+    var at = scanning.FIRST
+    if marks[scanning.STATE] == scanning.INDENTED {
+      if r.owner == "" {
+        return Invalid("the first record has no name before it")
+      }
+    } else {
+      let first = word(text, marks, at)
+      if text.byte(marks[at]) == 36 {
+        let line = marks.len() > at + 4 ? raw(text, marks, at + 4) : ""
+        return self.directive(first, words(text, marks, at + 2), line, title, depth)
+      }
+      if first != r.written or r.owner == "" {
+        r.owner = names.tidy(names.absolute(first, r.origin))
+        r.written = first
+      }
+      at += 2
+    }
+
+    // [ttl] [class] kind, or [class] [ttl] kind
+    var ttl = -1
+    var has_class = false
+    var number = -1
+    while number < 0 {
+      if at >= marks.len() {
+        return Invalid("the record of {r.owner} has no kind")
+      }
+      let w = word(text, marks, at)
+      at += 2
+      let b = w == "" ? 0 : w.byte(0)
+      if ttl < 0 and b >= 48 and b <= 57 {
+        ttl = spelling.seconds(w)
+        if ttl < 0 {
+          return Invalid("\"{w}\" isn't a time to live, like 3600 or 1h30m")
+        }
+        continue
+      }
+      let class = has_class ? -1 : class_number(w)
+      if class >= 0 and class != 255 and class != 254 {
+        has_class = true
+        r.class = class
+        continue
+      }
+      number = kind_number(w)
+      if number < 0 {
+        return Invalid("\"{w}\" isn't a kind of record")
+      }
+    }
+    if ttl < 0 {
+      ttl = r.ttl
+    } else if not r.fixed_ttl {
+      r.ttl = ttl
+    }
+    let data = r.data(number, text, marks, at)
+    // The number says something only when the class has no name.
+    let class = Class.of(r.class)
+    r.made = [Record(r.owner, data, ttl, class, class == kinds.ClassOther ? r.class : 0)]
+    r.count += 1
+    r
+  }
+
+  // The kinds that zones are full of go straight; the others through their layout.
+  private fn data(self, number: Int, text: String, marks: List[Int], at: Int) -> Data! {
+    if marks.len() - at == 2 and marks[at + 1] % 2 == 0 {
+      let w = word(text, marks, at)
+      match number {
+        1 -> {
+          if spelling.is_v4(w) {
+            return data.A(w)
+          }
+        }
+        2 -> return data.NS(names.tidy(names.absolute(w, self.origin)))
+        5 -> return data.CNAME(names.tidy(names.absolute(w, self.origin)))
+        12 -> return data.PTR(names.tidy(names.absolute(w, self.origin)))
+        _ -> {}
+      }
+    }
+    if number == 15 and marks.len() - at == 4 {
+      let preference = spelling.number(word(text, marks, at), 2)
+      return data.MX(preference.uint16_be(0), names.tidy(names.absolute(word(text, marks, at + 2), self.origin)))
+    }
+    let texts = words(text, marks, at)
+    if texts.len() == 0 {
+      return Invalid("the {kind_text(number)} record of {self.owner} has no data")
+    }
+    showing.data_of(number, texts, self.origin)
+  }
+
+  // ================================================================ $ORIGIN and its kind
+
+  private fn directive(self, name: String, words: List[String], line: String, title: String, depth: Int) -> Reader! {
+    var r = self
+    r.made = []
+    match name.upper() {
+      "$ORIGIN" -> {
+        if words.len() != 1 {
+          return Invalid("$ORIGIN takes one name")
+        }
+        r.origin = names.tidy(names.absolute(words[0], r.origin))
+        // The same word means another name now.
+        r.written = ""
+      }
+      "$TTL" -> {
+        r.ttl = words.len() == 1 ? spelling.seconds(words[0]) : -1
+        if r.ttl < 0 {
+          return Invalid("$TTL takes seconds, like 3600 or 1h30m")
+        }
+        r.fixed_ttl = true
+      }
+      "$INCLUDE" -> r = r.included(words, title, depth)
+      "$GENERATE" -> r = r.generated(words, line)
+      _ -> return Invalid("{name} isn't one of $ORIGIN, $TTL, $INCLUDE and $GENERATE")
+    }
+    r
+  }
+
+  private fn included(self, words: List[String], title: String, depth: Int) -> Reader! {
+    if words.len() < 1 or words.len() > 2 {
+      return Invalid("$INCLUDE takes the name of a file, and may take an origin")
+    }
+    let load = match self.options.include {
+      some(f) -> f
+      none -> return Invalid("$INCLUDE \"{words[0]}\" isn't allowed: give the option `include`")
+    }
+    if depth >= self.options.max_depth {
+      return Invalid("files include each other more than {self.options.max_depth} deep")
+    }
+    let text = load(words[0]) catch e {
+      return Invalid("$INCLUDE \"{words[0]}\": {e.message}")
+    }
+    var r = self
+    if words.len() == 2 {
+      r.origin = names.tidy(names.absolute(words[1], self.origin))
+      r.written = ""
+    }
+    r = r.file(text, "{words[0]}, ", depth + 1)
+
+    // What the file changed holds only inside it (RFC 1035, 5.1).
+    r.origin = self.origin
+    r.owner = self.owner
+    r.written = ""
+    r
+  }
+
+  // $GENERATE 1-10/2 host$ A 192.0.2.$: a line for each number.
+  private fn generated(self, words: List[String], line: String) -> Reader! {
+    if words.len() < 4 {
+      return Invalid("$GENERATE takes numbers, a name, a kind and data: $GENERATE 1-10 host$ A 192.0.2.$")
+    }
+    let parts = words[0].split("/")
+    let ends = parts[0].split("-")
+    let from = ends.len() == 2 ? spelling.scaled(ends[0], 0) : -1
+    let to = ends.len() == 2 ? spelling.scaled(ends[1], 0) : -1
+    let step = parts.len() == 1 ? 1 : (parts.len() == 2 ? spelling.scaled(parts[1], 0) : -1)
+    if from < 0 or to < from or step < 1 {
+      return Invalid("\"{words[0]}\" isn't a range of numbers, like 1-10 or 0-100/2")
+    }
+    if (to - from) / step >= self.options.max_generated {
+      return Invalid("$GENERATE makes at most {self.options.max_generated} records here")
+    }
+    if line.upper().contains("$GENERATE") or line.starts_with("$INCLUDE") {
+      return Invalid("$GENERATE makes records, nothing else")
+    }
+    var all: List[Record] = []
+    var r = self
+    var n = from
+    while n <= to {
+      r = r.file("{filled(line, n)}\n", "", self.options.max_depth) catch e {
+        return Invalid("of $GENERATE {n}, {e.message}")
+      }
+      for r in r.made {
+        all.push(r)
+      }
+      n += step
+    }
+    r.made = all
+    r
+  }
+}
+
+private fn word(text: String, marks: List[Int], at: Int) -> String {
+  text.slice(marks[at], marks[at + 1] / 2)
+}
+
+// Everything from a word to the last one, quotes too.
+private fn raw(text: String, marks: List[Int], at: Int) -> String {
+  let last = marks[marks.len() - 1]
+  text.slice(marks[at] - marks[at + 1] % 2, last / 2 + last % 2)
+}
+
+private fn words(text: String, marks: List[Int], from: Int) -> List[String] {
+  var out: List[String] = []
+  var at = from
+  while at < marks.len() {
+    out.push(word(text, marks, at))
+    at += 2
+  }
+  out
+}
+
+/*
+  A line of $GENERATE with its number: $ is the number, $$ and \$ a $, and
+  ${offset,width,base} the number plus the offset, with zeros up to the width, in base
+  d, o, x or X; n and N are for the names of IPv6 addresses, digit by digit.
+*/
+private fn filled(line: String, n: Int) -> String! {
+  var out: List[String] = []
+  var from = 0
+  var at = 0
+  while at < line.len() {
+    let b = line.byte(at)
+    if b == 92 and at + 1 < line.len() {
+      if line.byte(at + 1) == 36 {
+        out.push(line.slice(from, at))
+        from = at + 1
+      }
+      at += 2
+      continue
+    }
+    if b != 36 {
+      at += 1
+      continue
+    }
+    out.push(line.slice(from, at))
+    at += 1
+    if at < line.len() and line.byte(at) == 36 {
+      from = at
+      at += 1
+      continue
+    }
+    if at < line.len() and line.byte(at) == 123 {
+      let rest = line.slice(at + 1, line.len())
+      let close = match rest.find("}") {
+        some(i) -> i
+        none -> return Invalid("a $\{ isn't closed")
+      }
+      out.push(shaped(n, rest.slice(0, close))?)
+      at += close + 2
+    } else {
+      out.push("{n}")
+    }
+    from = at
+  }
+  out.push(line.slice(from, line.len()))
+  out.join("")
+}
+
+private fn shaped(n: Int, how: String) -> String! {
+  let parts = how.split(",")
+  let below = parts[0].starts_with("-")
+  let offset = spelling.scaled(below ? parts[0].slice(1, parts[0].len()) : parts[0], 0)
+  let width = parts.len() > 1 ? spelling.scaled(parts[1], 0) : 0
+  let base = parts.len() > 2 ? parts[2] : "d"
+  let value = below ? n - offset : n + offset
+  if offset < 0 or width < 0 or width > 255 or value < 0 or parts.len() > 3 {
+    return Invalid("\"\{{how}}\" isn't an offset, a width and a base, like \{0,3,d}")
+  }
+  let digits = match base {
+    "d" -> based(value, 10)
+    "o" -> based(value, 8)
+    "x", "n" -> based(value, 16)
+    "X", "N" -> based(value, 16).upper()
+    _ -> return Invalid("\"{base}\" isn't a base: they are d, o, x, X, n and N")
+  }
+  if base != "n" and base != "N" {
+    return digits.pad_left(width, "0")
+  }
+  // The digits from the last one, with a dot after each; the width counts the dots, so
+  // an even one that isn't too small ends with a dot.
+  let all = digits.pad_left((width + 1) / 2, "0")
+  var out: List[String] = []
+  for i in 0..all.len() {
+    out.push(all.slice(all.len() - 1 - i, all.len() - i))
+  }
+  "{out.join(".")}{width % 2 == 0 and width / 2 >= digits.len() ? "." : ""}"
+}
+
+private fn based(value: Int, base: Int) -> String {
+  var out: List[String] = []
+  var n = value
+  while n > 0 or out.len() == 0 {
+    out.push("0123456789abcdef".slice(n % base, n % base + 1))
+    n /= base
+  }
+  out.reverse()
+  out.join("")
+}

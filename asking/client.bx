@@ -1,0 +1,354 @@
+/*
+  client: asks one server, over UDP, TCP, TLS or HTTPS, and takes only an answer to its
+  own question.
+*/
+
+import asking.{transfers, udp}
+import asking.stream.{Incoming, Line}
+import base64
+import crypto
+import http
+import ip
+import messages.domains
+import messages.kinds.{Kind}
+import messages.message.{Message, Question}
+import messages.preparing
+import net
+import signing.tsig.{Key, Session}
+import time
+import tls
+import wire.reading
+
+enum Protocol {
+  Udp = "udp"
+  Tcp = "tcp"
+  // DNS over TLS, port 853 (RFC 7858).
+  Tls = "tls"
+  // DNS over HTTPS (RFC 8484).
+  Https = "https"
+}
+
+// How many answers to other questions a client reads over UDP before it thinks that
+// somebody is guessing, and asks over TCP.
+let MAX_STRAYS = 20
+
+type Client {
+  // An IP address. For Tcp and Tls a name does too, and for Https it's the address of
+  // a page: "https://dns.example.com/dns-query".
+  server: String
+  // 0: 53, or 853 for Tls.
+  port: Int = 0
+  protocol: Protocol = Udp
+  // How long one try may take, in milliseconds.
+  timeout: Int = 2000
+  tries: Int = 2
+  // The largest answer over UDP, in bytes. More than 1,232 may get lost on the way.
+  size: Int = 1232
+  // Asks again over TCP when an answer didn't fit.
+  tcp_when_cut: Bool = true
+  // Mixes capitals in the question at random: one more thing that a forger must guess.
+  // A few old servers don't repeat them.
+  mix_capitals: Bool = false
+  // For Tls: the name in the server's certificate, when `server` is an address.
+  tls_name: String = ""
+  // For Tls and Https: a PEM file of authorities to trust, instead of the system's.
+  ca_file: String = ""
+  // For Https: sends the question in the page's address, so that caches in between can
+  // help.
+  get: Bool = false
+  // Signs the questions, and wants signed answers (TSIG).
+  key: Key? = none
+
+  // ================================================================ asking
+
+  // The answer to a question. NXDomain and such are answers too: look at `code`.
+  // Unavailable when the server can't be reached or doesn't answer in time.
+  fn ask(self, name: String, kind: Kind) -> Message! {
+    self.send(preparing.query(name, kind))
+  }
+
+  /*
+    Sends a message and gives the answer to it. Each try has a new `id`, that nobody can
+    guess; the answer has the one of `message`. An EDNS size that isn't set is `size`.
+  */
+  fn send(self, message: Message) -> Message! {
+    var question = message
+    match question.edns {
+      some(e) -> {
+        var edns = e
+        edns.size = self.size
+        question.edns = edns
+      }
+      none -> {}
+    }
+    var last: Error? = none
+    for _ in 0..self.tries {
+      let answer = self.once(question) catch Unavailable(e) {
+        last = e
+        continue
+      }
+      var out = answer
+      out.id = message.id
+      return out
+    }
+    match last {
+      some(e) -> return e
+      none -> {}
+    }
+    Unavailable("the client has no tries")
+  }
+
+  private fn once(self, message: Message) -> Message! {
+    var question = message
+    question.id = preparing.new_id()
+    if self.mix_capitals and question.questions.len() > 0 {
+      question.questions[0].name = mixed(question.questions[0].name)
+    }
+    var answer = match self.protocol {
+      Udp -> self.over_udp(question)?
+      Https -> self.over_https(question)?
+      _ -> self.over_stream(question)?
+    }
+    // A server from before EDNS doesn't understand its record (RFC 6891, 7).
+    let plain = match answer.edns {
+      some(_) -> false
+      none -> true
+    }
+    if answer.code == kinds.FormErr and plain and has_edns(question) {
+      question.edns = none
+      return self.once(question)
+    }
+    answer.questions = message.questions
+    answer
+  }
+
+  private fn at_port(self) -> Int {
+    self.port != 0 ? self.port : (self.protocol == Tls ? 853 : 53)
+  }
+
+  // The bytes of a question, signed when there's a key.
+  fn outgoing(self, question: Message) -> Outgoing! {
+    match self.key {
+      some(k) -> {
+        let signed = Session(k).sign(question, time.now().unix())
+        Outgoing(signed.bytes, self.mix_capitals, signed.session)
+      }
+      none -> Outgoing(question.write()?, self.mix_capitals)
+    }
+  }
+
+  private fn over_udp(self, question: Message) -> Message! {
+    let ends = time.now_ms() + self.timeout
+    if not ip_address(self.server) {
+      return Invalid("over UDP the server is an IP address, not \"{self.server}\"")
+    }
+    let signed = self.outgoing(question)
+    let socket = udp.connect(self.server, self.at_port(), self.timeout)
+    let answer = self.exchange(socket, question, signed, ends) catch e {
+      socket.close()
+      return e
+    }
+    socket.close()
+    if answer.truncated and self.tcp_when_cut {
+      return self.over_stream(question)
+    }
+    answer
+  }
+
+  private fn exchange(self, socket: udp.Socket, question: Message, signed: Outgoing, ends: Int) -> Message! {
+    socket.send(signed.bytes)
+    for _ in 0..MAX_STRAYS {
+      let data = socket.receive(ends)
+      // What isn't an answer to this question is somebody else's, or a forgery.
+      let answer = incoming(data, question, signed) catch Invalid {
+        continue
+      }
+      return answer.message
+    }
+    if not self.tcp_when_cut {
+      return Unavailable("only answers to other questions came: somebody may be forging them")
+    }
+    // Over TCP nobody can answer in the server's place without being on the way.
+    var cut = question
+    cut.truncated = true
+    cut
+  }
+
+  // A connection for more than one question: opening one costs more than asking.
+  fn connect(self) -> Connection! {
+    if self.protocol == Udp or self.protocol == Https {
+      return Invalid("a connection is over Tcp or Tls, not {self.protocol}")
+    }
+    Connection(self.line()?, self)
+  }
+
+  private fn line(self) -> Line! {
+    if self.protocol != Tls {
+      return stream.Plain(net.connect_within(self.server, self.at_port(), self.timeout)?)
+    }
+    let settings = tls.Client(self.ca_file, "", "", ["dot"])
+    if self.tls_name == "" {
+      return stream.Secure(tls.connect_using(self.server, self.at_port(), settings, self.timeout)?)
+    }
+    let ends = time.now_ms() + self.timeout
+    let tcp = net.connect_within(self.server, self.at_port(), self.timeout)
+    stream.Secure(tls.upgrade_using(tcp, self.tls_name, settings, ends)?)
+  }
+
+  private fn over_stream(self, question: Message) -> Message! {
+    let c = Connection(self.line()?, self)
+    let answer = c.exchange(question) catch e {
+      c.close()
+      return e
+    }
+    c.close()
+    answer
+  }
+
+  private fn over_https(self, question: Message) -> Message! {
+    var asked = question
+    // The connection is encrypted and answers one question: with 0 a cache in between
+    // sees the same one again.
+    asked.id = 0
+    let signed = self.outgoing(asked)
+    var request = http.request().timeout(self.timeout).with_headers({"Accept": "application/dns-message"}).max_size(65535)
+    if self.ca_file != "" {
+      request = request.with_ca(self.ca_file)
+    }
+    let response = match self.get {
+      true -> {
+        let mark = self.server.contains("?") ? "&" : "?"
+        request.get("{self.server}{mark}dns={base64.url_encode(signed.bytes)}")?
+      }
+      false -> request.with_bytes(signed.bytes, "application/dns-message").send("POST", self.server)?
+    }
+    if response.code != 200 {
+      return Unavailable("{self.server} answered with the status {response.code}")
+    }
+    var answer = incoming(response.body.to_bytes(), asked, signed).message
+    answer.id = question.id
+    answer
+  }
+}
+
+// ================================================================ a connection
+
+// Asks one question after the other over the same connection. Close it at the end.
+type Connection {
+  private line: Line
+  private client: Client
+
+  fn ask(self, name: String, kind: Kind) -> Message! {
+    self.send(preparing.query(name, kind))
+  }
+
+  fn send(self, message: Message) -> Message! {
+    var question = message
+    question.id = preparing.new_id()
+    var answer = self.exchange(question)
+    answer.id = message.id
+    answer
+  }
+
+  fn close(self) {
+    self.line.close()
+  }
+
+  fn exchange(self, question: Message) -> Message! {
+    let ends = time.now_ms() + self.client.timeout
+    let signed = self.client.outgoing(question)
+    self.line.send(signed.bytes, ends)
+    let next = Incoming(self.line).next(ends)
+    match next.message {
+      some(data) -> incoming(data, question, signed)?.message
+      none -> Unavailable("the server closed the connection without an answer")
+    }
+  }
+}
+
+// ================================================================ what goes and what comes
+
+type Outgoing {
+  bytes: Bytes
+  // Whether the answer must repeat the name letter by letter, capitals too.
+  exact: Bool
+  session: Session? = none
+}
+
+type Arrived {
+  message: Message
+  session: Session? = none
+}
+
+/*
+  The answer in these bytes. Invalid when they aren't one to this question: another id,
+  another question, no answer at all. Unauthorized when it should be signed and isn't
+  rightly.
+*/
+fn incoming(data: Bytes, question: Message, sent: Outgoing) -> Arrived! {
+  let answer = reading.read(data, false)
+  if not is_answer(answer, question) or sent.exact and answer.questions != question.questions {
+    return Invalid("the server sent something that isn't an answer to this question")
+  }
+  match sent.session {
+    some(s) -> {
+      // The first answer of a session must be signed: `check` sees to it.
+      let checked = s.check(data, time.now().unix())
+      Arrived(checked.message, checked.session)
+    }
+    none -> Arrived(answer)
+  }
+}
+
+// Whether a message answers this question: its id, its purpose and the question that
+// it repeats.
+fn is_answer(answer: Message, question: Message) -> Bool {
+  if not answer.response or answer.id != question.id or answer.purpose_value() != question.purpose_value() {
+    return false
+  }
+  if answer.questions.len() == 0 {
+    // A server that didn't understand the question, or an update, may leave it out.
+    return answer.code != kinds.NoError or question.purpose != kinds.Query
+  }
+  answer.questions == question.questions or same_question(answer.questions, question.questions)
+}
+
+private fn same_question(a: List[Question], b: List[Question]) -> Bool {
+  if a.len() != b.len() {
+    return false
+  }
+  for i in 0..a.len() {
+    let same = a[i].kind_number() == b[i].kind_number() and a[i].class_value() == b[i].class_value()
+    if not same or not domains.same(a[i].name, b[i].name) {
+      return false
+    }
+  }
+  true
+}
+
+private fn has_edns(m: Message) -> Bool {
+  match m.edns {
+    some(_) -> true
+    none -> false
+  }
+}
+
+private fn ip_address(text: String) -> Bool {
+  match ip.address(text) {
+    ok(_) -> true
+    err(_) -> false
+  }
+}
+
+// Each letter as a capital or not, at random.
+fn mixed(name: String) -> String {
+  let random = crypto.random_bytes(name.len())
+  var out: List[Byte] = name.to_bytes().to_list()
+  for i in 0..out.len() {
+    let b = out[i] & 0xdf
+    if b >= 65 and b <= 90 and random.byte(i) & 1 == 1 {
+      out[i] = out[i] ^ 32
+    }
+  }
+  out.to_bytes().to_string() ?? name
+}

@@ -1,0 +1,388 @@
+/*
+  zone: the records of a domain, to look in, to change, and to answer from.
+
+  A `Zone` is like a channel: give it to other processes, and all have the same one.
+  What one changes, the others see. Its records are in a `shared.Table`, by name with
+  small letters; a name that only has names below it is there too, without records, as
+  DNS wants ("empty non-terminals").
+*/
+
+import asking.transfers
+import messages.data.{Nsec3Param, Soa}
+import messages.domains
+import messages.kinds.{Kind}
+import messages.message.{Record}
+import shared
+import signing.zones as whole_zones
+import wire.names
+import texts.showing
+import zones.{answering, changing, updating}
+import zones.reading.{ZoneOptions}
+
+// What a name has: its records, and how many names stand right below it.
+type Node {
+  records: List[Record] = []
+  below: Int = 0
+}
+
+type Zone {
+  // "example.com."
+  origin: String
+  private nodes: shared.Table[String, Node]
+  // For a signed zone, its names in order, to find the one before a name.
+  private order: shared.Table[Int, String]
+  // The changes that `changes_since` still knows, by the serial that they start from.
+  private journal: shared.Table[Int, changing.Step]
+
+  // ================================================================ looking
+
+  // The records of a name, of every kind. Empty when there are none.
+  fn at(self, name: String) -> List[Record] {
+    match self.nodes.get(small(name)) {
+      some(n) -> n.records
+      none -> []
+    }
+  }
+
+  // The records of a name and a kind.
+  fn find(self, name: String, kind: Kind) -> List[Record] {
+    of_kind(self.at(name), kind.number())
+  }
+
+  // Whether the name is there, or names below it are.
+  fn has(self, name: String) -> Bool {
+    self.nodes.has(small(name))
+  }
+
+  // What the zone says about itself: its servers' serial number and times.
+  fn soa(self) -> Soa! {
+    for r in self.at(self.origin) {
+      match r.data {
+        SOA(s) -> return s
+        _ -> {}
+      }
+    }
+    NotFound("the zone {self.origin} has no SOA record")
+  }
+
+  fn serial(self) -> Int! {
+    self.soa().serial
+  }
+
+  // Every record: the SOA first, then name by name in the order of DNSSEC.
+  fn records(self) -> List[Record] {
+    var first: List[Record] = []
+    var out: List[Record] = []
+    for name in self.names() {
+      var records = self.at(name)
+      records.sort_by(fn(r) => r.data.number())
+      for r in records {
+        if r.data.number() == 6 {
+          first.push(r)
+        } else {
+          out.push(r)
+        }
+      }
+    }
+    for r in out {
+      first.push(r)
+    }
+    first
+  }
+
+  // Every name with records, in the order of DNSSEC.
+  fn names(self) -> List[String] {
+    var out: List[String] = []
+    for name in self.nodes.keys() {
+      if self.at(name).len() > 0 {
+        out.push(name)
+      }
+    }
+    sorted(out)
+  }
+
+  // As a zone file.
+  fn text(self) -> String {
+    var out = ["$ORIGIN {self.origin}\n"]
+    for r in self.records() {
+      out.push("{r.text()}\n")
+    }
+    out.join("")
+  }
+
+  // Which hash the NSEC3 records of the zone use. `none`: it has none.
+  fn hashes(self) -> Nsec3Param? {
+    for r in self.find(self.origin, kinds.TypeNSEC3PARAM) {
+      match r.data {
+        NSEC3PARAM(p) -> return p
+        _ -> {}
+      }
+    }
+    none
+  }
+
+  // The names of the chain of NSEC or NSEC3 records in order, for `before`. Only a
+  // signed zone has them.
+  private fn index(self) {
+    self.order.clear()
+    let kind = match self.hashes() {
+      some(_) -> kinds.TypeNSEC3
+      none -> kinds.TypeNSEC
+    }
+    if kind == kinds.TypeNSEC and self.find(self.origin, kind).len() == 0 {
+      return
+    }
+    var chain: List[String] = []
+    for name in self.nodes.keys() {
+      if self.find(name, kind).len() > 0 {
+        chain.push(name)
+      }
+    }
+    chain = sorted(chain)
+    for i in 0..chain.len() {
+      self.order.put(i, chain[i])
+    }
+  }
+
+  // The last name of the chain that comes before `name`, or is it. The chain is a
+  // circle: before its first one comes its last.
+  private fn before(self, name: String) -> String {
+    let key = names.sort_key(name)
+    var low = -1
+    var high = self.order.len()
+    while high - low > 1 {
+      let middle = (low + high) / 2
+      if names.sort_key(self.order.get(middle) ?? "") <= key {
+        low = middle
+      } else {
+        high = middle
+      }
+    }
+    self.order.get(low < 0 ? self.order.len() - 1 : low) ?? self.origin
+  }
+
+  // ================================================================ changing one record
+
+  /*
+    Adds a record. One that is there already is only given the new time to live: the
+    records of one name and kind all have the same. Invalid when it can't be in the
+    zone: a name outside it, or a CNAME beside other records.
+
+    The serial number stays: `change` does several at once and raises it.
+  */
+  fn add(self, record: Record) -> ! {
+    let name = domains.full(record.name)
+    if not domains.is_under(name, self.origin) {
+      return Invalid("{name} isn't in the zone {self.origin}")
+    }
+    let number = record.data.number()
+    var out: List[Record] = []
+    for r in self.at(name) {
+      let same_kind = r.data.number() == number
+      // A name has one SOA and one CNAME: the new one takes the place of the other.
+      if same_kind and (r.data == record.data or number == 5 or number == 6) {
+        continue
+      }
+      // A signature keeps the time of what it signs.
+      out.push(same_kind and number != 46 ? Record(r.name, r.data, record.ttl, r.class, r.class_number) : r)
+    }
+    out.push(Record(name, record.data, record.ttl, record.class, record.class_number))
+    can_stand(out)
+    self.put(name.lower(), out)
+  }
+
+  // Takes one record out. Its time to live doesn't matter. Was it there?
+  @ignorable
+  fn remove(self, record: Record) -> Bool {
+    let there = self.at(record.name)
+    var out: List[Record] = []
+    for r in there {
+      if r.data != record.data {
+        out.push(r)
+      }
+    }
+    if out.len() < there.len() {
+      self.put(small(record.name), out)
+    }
+    out.len() < there.len()
+  }
+
+  // Takes the records of a kind out, and says how many there were.
+  @ignorable
+  fn remove_kind(self, name: String, kind: Kind) -> Int {
+    let there = self.at(name)
+    var out: List[Record] = []
+    for r in there {
+      if r.data.number() != kind.number() {
+        out.push(r)
+      }
+    }
+    if out.len() < there.len() {
+      self.put(small(name), out)
+    }
+    there.len() - out.len()
+  }
+
+  // Takes every record of a name out.
+  @ignorable
+  fn remove_name(self, name: String) -> Int {
+    let n = self.at(name).len()
+    if n > 0 {
+      self.put(small(name), [])
+    }
+    n
+  }
+
+  // The records of a name, in small letters, from now on. The names above it are kept,
+  // and go when nothing is below them any more.
+  private fn put(self, name: String, records: List[Record]) {
+    let was = self.nodes.get(name)
+    let is_new = match was {
+      some(_) -> false
+      none -> true
+    }
+    let below = match was {
+      some(n) -> n.below
+      none -> 0
+    }
+    if records.len() == 0 and below == 0 and name != self.origin.lower() {
+      if self.nodes.forget(name) {
+        self.count(domains.parent(name), -1)
+      }
+      return
+    }
+    self.nodes.put(name, Node(records, below))
+    if is_new and name != self.origin.lower() {
+      self.count(domains.parent(name), 1)
+    }
+  }
+
+  private fn count(self, name: String, more: Int) {
+    let n = self.nodes.get(name) ?? Node()
+    if n.below + more == 0 and n.records.len() == 0 and name != self.origin.lower() {
+      self.nodes.forget(name)
+      self.count(domains.parent(name), -1)
+      return
+    }
+    let is_new = not self.nodes.has(name)
+    self.nodes.put(name, Node(n.records, n.below + more))
+    if is_new and name != self.origin.lower() {
+      self.count(domains.parent(name), 1)
+    }
+  }
+
+  // ================================================================ making one
+
+  // The zone of these records. Its name is the one of its SOA record.
+  fn of(records: List[Record]) -> Zone! {
+    var origin = ""
+    for r in records {
+      if r.data.number() == 6 {
+        if origin != "" and not domains.same(r.name, origin) {
+          return Invalid("there are two SOA records, for {origin} and {r.name}: a zone has one")
+        }
+        origin = r.name
+      }
+    }
+    if origin == "" {
+      return Invalid("there's no SOA record, and a zone starts with one")
+    }
+    let z = Zone(origin, shared.table(), shared.table(), shared.table())
+    z.journal.limit(changing.REMEMBERED, 0)
+
+    var places: Map[String, Int] = {}
+    var groups: List[List[Record]] = []
+    for r in records {
+      if not domains.is_under(r.name, origin) {
+        return Invalid("{r.name} isn't in the zone {origin}")
+      }
+      let name = r.name.lower()
+      match places[name] {
+        some(i) -> groups[i].push(r)
+        none -> {
+          places[name] = groups.len()
+          groups.push([r])
+        }
+      }
+    }
+    for g in groups {
+      let group = once(g)
+      can_stand(group)
+      z.put(group[0].name.lower(), group)
+    }
+    z.index()
+    z
+  }
+}
+
+/*
+  The zone of a zone file. Its name is the one of its SOA record, which it must have.
+  Invalid says the line, or which record can't be.
+*/
+fn from_text(text: String, options: ZoneOptions) -> Zone! {
+  Zone.of(reading.read(text, options))
+}
+
+// The records without those that are twice there, with one time to live for each kind:
+// the first one's.
+private fn once(records: List[Record]) -> List[Record] {
+  if records.len() == 1 {
+    return records
+  }
+  var seen: Map[String, Bool] = {}
+  var ttls: Map[Int, Int] = {}
+  var out: List[Record] = []
+  for r in records {
+    let number = r.data.number()
+    let text = "{number} {showing.data_text(r.data)}"
+    if seen.has(text) {
+      continue
+    }
+    seen[text] = true
+    // A signature has the time of what it signs.
+    let ttl = number == 46 ? r.ttl : ttls[number] ?? r.ttl
+    ttls[number] = ttl
+    out.push(Record(r.name, r.data, ttl, r.class, r.class_number))
+  }
+  out
+}
+
+// Whether records can be of one name: nothing but signatures stands beside a CNAME.
+private fn can_stand(records: List[Record]) -> ! {
+  var aliases = 0
+  var others = 0
+  for r in records {
+    let n = r.data.number()
+    if n == 5 {
+      aliases += 1
+    } else if n != 46 and n != 47 and n != 50 {
+      others += 1
+    }
+  }
+  if aliases > 1 or aliases == 1 and others > 0 {
+    return Invalid("{records[0].name} has a CNAME record, and nothing else can stand beside it")
+  }
+}
+
+// The records of one kind.
+fn of_kind(records: List[Record], number: Int) -> List[Record] {
+  var out: List[Record] = []
+  for r in records {
+    if r.data.number() == number {
+      out.push(r)
+    }
+  }
+  out
+}
+
+// The name as the table has it.
+fn small(name: String) -> String {
+  names.absolute(name, ".").lower()
+}
+
+// Names in the order of DNSSEC.
+fn sorted(all: List[String]) -> List[String] {
+  var out = all
+  out.sort_by(fn(name) => names.sort_key(name))
+  out
+}

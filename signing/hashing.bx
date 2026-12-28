@@ -1,0 +1,33 @@
+/*
+  hashing: the names of NSEC3 (RFC 5155), which say that a name doesn't exist without
+  showing those that do.
+*/
+
+import crypto
+import messages.data.{Nsec3Param}
+import wire.{names, spelling}
+
+// More rounds than this only cost time, and resolvers give up (RFC 9276).
+let MAX_ROUNDS = 500
+
+// The hash of a name: 20 bytes.
+fn hash(name: String, salt: Bytes, rounds: Int) -> Bytes! {
+  if rounds < 0 or rounds > MAX_ROUNDS {
+    return Invalid("{rounds} rounds of hashing: this package does {MAX_ROUNDS} at most")
+  }
+  var out = names.lowered(names.wire_of(name))
+  for _ in 0..rounds + 1 {
+    var data: List[Byte] = out.to_list()
+    data.append(salt)
+    out = crypto.sha1(data.to_bytes())
+  }
+  out
+}
+
+// The name of the NSEC3 record of a name.
+fn owner(name: String, param: Nsec3Param, zone: String) -> String {
+  let bytes = hash(name, param.salt, param.iterations) catch _ {
+    return zone
+  }
+  "{spelling.base32(bytes).lower()}.{zone == "." ? "" : zone}"
+}
