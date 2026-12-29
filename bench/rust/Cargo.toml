@@ -2,9 +2,13 @@
 name = "dnsbench"
 version = "0.1.0"
 edition = "2021"
+default-run = "dnsbench"
 
 [dependencies]
 hickory-proto = { version = "=0.26.4", features = ["dnssec-ring"] }
+hickory-server = "=0.26.4"
+async-trait = "0.1"
+tokio = { version = "1", features = ["net", "rt-multi-thread", "macros"] }
 critical-section = { version = "1", features = ["std"] }
 
 [profile.release]
