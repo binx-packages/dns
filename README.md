@@ -445,14 +445,21 @@ So it reads short answers and zones faster than Go, and is slower with the other
 
 A server, asked by the same program (`bench/serve.sh`), in answers a second:
 
-| | dns (BinX) | with `direct` | miekg/dns (Go) | hickory-server (Rust) |
+| On Linux | dns (BinX) | with `direct` | miekg/dns (Go) | hickory-server (Rust) |
+|---|---|---|---|---|
+| UDP, 1 client that waits for each answer | 90,400 | 112,200 | 76,900 | **116,800** |
+| UDP, 50 clients | 219,600 | **247,000** | 169,800 | 225,500 |
+| TCP, 1 client | 110,400 | **112,100** | 92,800 | 31,700 |
+| TCP, 50 clients | 312,500 | 294,200 | 313,100 | **319,500** |
+
+| On a Mac | dns (BinX) | with `direct` | miekg/dns (Go) | hickory-server (Rust) |
 |---|---|---|---|---|
 | UDP, 1 client that waits for each answer | 28,700 | **31,300** | 26,600 | 29,600 |
 | UDP, 50 clients | 69,100 | 89,600 | 87,900 | **106,600** |
 | TCP, 1 client | **30,000** | 29,200 | 29,700 | 28,000 |
 | TCP, 50 clients | 104,200 | **105,600** | 96,700 | 97,100 |
 
-The average of two turns, and one turn differs from the next by up to 15%: take a difference below that as none. So with 50 clients over UDP hickory answers most, and the rest is close together. `direct` is for a function that answers from memory, as Go's does here. Without it each question has a process of its own, so that one that waits for a database holds nobody up.
+The average of two turns, and one turn differs from the next by up to 15%: take a difference below that as none. Linux is a container on the same computer. On a Mac the cores stand in line for the one UDP socket, inside the system: there it gives a quarter fewer answers than with `direct`. `direct` is for a function that answers from memory, as Go's does here. Without it each question has a process of its own, so that one that waits for a database holds nobody up.
 
 `bench/run.sh` and `bench/serve.sh` run them again.
 
