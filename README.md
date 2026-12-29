@@ -1,6 +1,6 @@
 # dns
 
-The names of the internet, for [BinX](https://binx-lang.org): find addresses and mail servers, ask any server any question, read and change zones, and run a name server of your own. In PHP the first part is `dns_get_record` and `checkdnsrr`; the rest needs other programs there.
+The names of the internet, for [BinX](https://binx-lang.org): find addresses and mail servers, ask any server any question, read and change zones, and run a name server of your own.
 
 ```binx
 import dns
