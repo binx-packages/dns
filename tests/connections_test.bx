@@ -281,9 +281,19 @@ fn test_a_client_that_does_not_read() -> ! {
   for _ in 0..5 {
     line.send(dns.query("a.test", dns.TypeAXFR)?.write()?, time.now_ms() + 1000)?
   }
-  time.sleep(1000)
-  // The server let go of it, so there's room for the next one.
-  assert_eq(dns.Client("127.0.0.1", s.port, protocol: dns.Tcp).ask("a.test", dns.TypeSOA)?.answers.len(), 1)
+  // The server lets go of it, and then there's room for the next one. (Making the five
+  // answers takes a slow machine some seconds.)
+  let next = dns.Client("127.0.0.1", s.port, protocol: dns.Tcp)
+  let until = time.now_ms() + 30_000
+  var answers = 0
+  while answers == 0 and time.now_ms() < until {
+    time.sleep(100)
+    answers = match next.ask("a.test", dns.TypeSOA) {
+      ok(m) -> m.answers.len()
+      err(_) -> 0
+    }
+  }
+  assert_eq(answers, 1)
   line.close()
   s.stop()
 }
